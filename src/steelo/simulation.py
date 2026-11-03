@@ -431,6 +431,8 @@ class SimulationConfig:
     # Use InitVar to accept but not store deprecated parameter for backward compatibility
     global_bf_ban: InitVar[bool] = None
     include_tariffs: bool = True  # Whether to include tariffs in trade modeling
+    # Whether to steer the trade LP towards the master's historic trade flows (no effect without the sheet)
+    include_historic_trade_flows: bool = True
     carbon_border_export_rebates: bool = (
         False  # Mirror the border charge as a rebate on exports leaving a priced region
     )

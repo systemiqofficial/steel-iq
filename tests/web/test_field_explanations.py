@@ -21,6 +21,7 @@ EXPLAINED_SETTINGS = {
     "capacity_policy_renovation_counts_as_replace",
     "chosen_emissions_boundary_for_carbon_costs",
     "carbon_border_export_rebates",
+    "include_historic_trade_flows",
     "hydrogen_ceiling_percentile",
     "geographical_clustering_scope",
     "top_n_loctechs_as_business_op",

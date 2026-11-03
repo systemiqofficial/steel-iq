@@ -8,6 +8,7 @@ from steelo.domain.models import (
     FurnaceGroup,
     CommodityAllocations,
     TradeTariff,
+    HistoricTradeFlows,
     LegalProcessConnector,
     AggregatedMetallicChargeConstraint,
     CountryMapping,
@@ -1049,6 +1050,29 @@ def log_carbon_border_outcomes(allocations: "tlp.Allocations", year: int) -> Non
     )
 
 
+def add_historic_trade_flows_to_lp(
+    historic_trade_flows: list[HistoricTradeFlows], year: Year, lp_model: tlp.TradeLPModel
+) -> None:
+    """Pass the historic trade flows that carry a penalty in this year to the LP model as soft targets.
+
+    A blank or zero penalty means the route is left free this year, so it gets no constraint at all.
+
+    Args:
+        historic_trade_flows: HistoricTradeFlows from the environment.
+        year: Current simulation year, selecting each route's penalty.
+        lp_model: The trade LP model to add the targets to.
+    """
+    logger = logging.getLogger(f"{__name__}.add_historic_trade_flows_to_lp")
+    targets: dict[tuple[str, str, str], tuple[float, float]] = {}
+    for flow in historic_trade_flows:
+        penalty = flow.get_penalty(year)
+        if penalty is None or penalty <= 0:
+            continue
+        targets[(flow.from_iso3, flow.to_iso3, flow.commodity.lower())] = (flow.reference_volume, penalty)
+    logger.info(f"Year {year}: {len(targets)} of {len(historic_trade_flows)} historic trade flows carry a penalty")
+    lp_model.add_historic_trade_flow_targets(targets)
+
+
 def set_up_steel_trade_lp(
     message_bus: MessageBus,
     year: Year,
@@ -1059,6 +1083,7 @@ def set_up_steel_trade_lp(
     aggregated_metallic_charge_constraints: list[AggregatedMetallicChargeConstraint] | None = None,
     transport_kpis: list[TransportKPI] | None = None,
     furnace_groups_override: list[Any] | None = None,
+    historic_trade_flows: list[HistoricTradeFlows] | None = None,
 ) -> tlp.TradeLPModel:
     """Set up the linear programming model for steel trade optimization.
 
@@ -1094,6 +1119,8 @@ def set_up_steel_trade_lp(
             extracting furnace groups from repository. When provided, uses clustered meta-furnace
             groups for reduced LP complexity. If None, extracts individual furnace groups from
             all plants in the repository.
+        historic_trade_flows: Optional list of HistoricTradeFlows. Routes with a positive penalty in
+            ``year`` become soft constraints pulling the flow towards its reference volume.
 
     Returns:
         TradeLPModel: Configured LP model ready for solving with:
@@ -1185,6 +1212,9 @@ def set_up_steel_trade_lp(
 
     if active_trade_tariffs is not None:
         enforce_trade_tariffs_on_allocations(message_bus, active_trade_tariffs, lp_model=lp_model)
+
+    if historic_trade_flows:
+        add_historic_trade_flows_to_lp(historic_trade_flows, year=year, lp_model=lp_model)
 
     # Convert new format aggregated constraints to old format for LP model
     if aggregated_metallic_charge_constraints and len(aggregated_metallic_charge_constraints) > 0:

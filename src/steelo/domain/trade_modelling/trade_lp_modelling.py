@@ -461,6 +461,8 @@ class TradeLPModel:
     Constraint Support:
         tariff_quotas_by_iso3: Volume limits on cross-border flows
         tariff_taxes_by_iso3: Additional costs on cross-border flows
+        historic_trade_flow_targets: Reference volumes on cross-border flows, kept as soft constraints
+            whose deviations are penalised in the objective
         secondary_feedstock_constraints: Regional scrap availability limits
         aggregated_commodity_constraints: Technology-level feedstock ratios
         transportation_costs: Location-specific transport costs
@@ -494,6 +496,8 @@ class TradeLPModel:
         self.real_life_costs_normalization_factor = 1
         self.tariff_quotas_by_iso3: dict[Tuple[str, str, str], float] = {}
         self.tariff_taxes_by_iso3: dict[Tuple[str, str, str], float] = {}
+        # (from_iso3, to_iso3, commodity) -> (reference volume in t, penalty in USD per t of deviation)
+        self.historic_trade_flow_targets: dict[Tuple[str, str, str], Tuple[float, float]] = {}
         self.secondary_feedstock_constraints: dict[str, Any] = {}
         self.aggregated_commodity_constraints: dict[tuple[str, str], dict[str, float]] | None = None
         self.transportation_costs: list[TransportationCost] = []
@@ -597,6 +601,11 @@ class TradeLPModel:
     ):
         self.tariff_quotas_by_iso3 = quota_dict
         self.tariff_taxes_by_iso3 = tax_dict
+
+    def add_historic_trade_flow_targets(self, targets: dict[Tuple[str, str, str], Tuple[float, float]]) -> None:
+        """Set the historic trade flow targets, keyed (from_iso3, to_iso3, commodity), valued (reference volume
+        in t, penalty in USD per t of deviation)."""
+        self.historic_trade_flow_targets = targets
 
     def add_commodities(self, commodities: list[Commodity]):
         commodities = [commodity for commodity in commodities if commodity is not None]
@@ -1029,6 +1038,59 @@ class TradeLPModel:
                     self.lp_model.quota_allocations[key].append((from_pc.name, to_pc.name, commodity.name))
 
     @time_function
+    def add_historic_trade_flow_allocations_as_parameters(self):
+        """Collect the allocations that count towards each historic trade flow target.
+
+        Matching follows the tariff keys, so a target on "iron" covers all iron products together. A target
+        with no legal allocation on its route is dropped: its deviation would be a constant in the objective.
+        """
+        logger = logging.getLogger(f"{__name__}.add_historic_trade_flow_allocations_as_parameters")
+        self.lp_model.historic_flow_allocations = {}
+        if not self.historic_trade_flow_targets:
+            return
+        for from_pc, to_pc, commodity in self.legal_allocations:
+            for key in potential_tariff_keys(from_pc.location.iso3, to_pc.location.iso3, commodity.name):
+                if key in self.historic_trade_flow_targets:
+                    self.lp_model.historic_flow_allocations.setdefault(key, []).append(
+                        (from_pc.name, to_pc.name, commodity.name)
+                    )
+        unmatched = sorted(set(self.historic_trade_flow_targets) - set(self.lp_model.historic_flow_allocations))
+        if unmatched:
+            logger.warning(
+                f"{len(unmatched)} historic trade flow(s) have no legal allocation on their route and are ignored: "
+                f"{unmatched[:10]}"
+            )
+
+    @time_function
+    def add_historic_trade_flow_constraints_to_lp(self):
+        """Add the historic trade flows as soft constraints.
+
+        For each target route: sum of matching allocations + under - over == reference volume. The escape
+        variables under and over are non-negative and cost the year's penalty per tonne in the objective.
+        """
+        keys = list(self.lp_model.historic_flow_allocations.keys())
+        self.lp_model.historic_flow_under_variable = pyo.Var(keys, domain=pyo.NonNegativeReals, initialize=0)
+        self.lp_model.historic_flow_over_variable = pyo.Var(keys, domain=pyo.NonNegativeReals, initialize=0)
+
+        def historic_flow_rule(model, *key):
+            return (
+                sum(model.allocation_variables[allocation] for allocation in model.historic_flow_allocations[key])
+                + model.historic_flow_under_variable[key]
+                - model.historic_flow_over_variable[key]
+                == self.historic_trade_flow_targets[key][0]
+            )
+
+        self.lp_model.historic_flow_constraints = pyo.Constraint(keys, rule=historic_flow_rule)
+
+    def get_historic_trade_flow_deviations(self) -> dict[Tuple[str, str, str], float]:
+        """Return the solved deviation per historic trade flow target in tonnes (positive: above the reference)."""
+        return {
+            key: pyo.value(self.lp_model.historic_flow_over_variable[key])
+            - pyo.value(self.lp_model.historic_flow_under_variable[key])
+            for key in self.lp_model.historic_flow_allocations
+        }
+
+    @time_function
     def add_minimum_and_maximum_ratio_constraints_to_lp(self):
         """
         Example re-implementation, showing how to speed up the sets:
@@ -1174,6 +1236,12 @@ class TradeLPModel:
             + sum(
                 self.lp_model.minimum_capacity_slack_variable[pc_name] * self.soft_minimum_capacity_slack_cost
                 for pc_name in self.lp_model.soft_minimum_capacities
+            )
+            # The penalty is USD/t like the allocation costs, so it is normalised the same way
+            + sum(
+                (self.lp_model.historic_flow_under_variable[key] + self.lp_model.historic_flow_over_variable[key])
+                * (self.historic_trade_flow_targets[key][1] / self.real_life_costs_normalization_factor)
+                for key in self.lp_model.historic_flow_allocations
             ),
             sense=pyo.minimize,
         )
@@ -1841,6 +1909,7 @@ class TradeLPModel:
         self.add_check_if_commodity_is_producable_as_parameter_to_lp()
         self.add_dependent_commodities_as_parameters_to_lp()
         self.add_tariff_quotas_and_tax_as_parameters()
+        self.add_historic_trade_flow_allocations_as_parameters()
         self.add_bom_energy_costs_as_parameter_to_lp()
         self.add_allocation_costs_as_parameters_to_lp()
         self.add_process_center_type_as_parameter_to_lp()
@@ -1853,6 +1922,7 @@ class TradeLPModel:
         self.add_bom_inflow_constraints_to_lp()
         self.add_minimum_and_maximum_ratio_constraints_to_lp()
         self.add_trade_quota_constraints_to_lp()
+        self.add_historic_trade_flow_constraints_to_lp()
         self.add_soft_minimum_capacity_constraints_to_lp()
         self.add_secondary_feedstock_constraints_to_lp()
         self.add_dependent_commodities_consistency_constraints_to_lp()
@@ -2121,6 +2191,14 @@ class TradeLPModel:
             carbon_border_charges=carbon_border_charges or None,
         )
         # self.allocations.validate_allocations()
+
+        if self.lp_model.historic_flow_allocations:
+            deviations = self.get_historic_trade_flow_deviations()
+            off_target = {key: dev for key, dev in deviations.items() if abs(dev) >= self.lp_epsilon}
+            logging.getLogger(f"{__name__}.extract_solution").info(
+                f"Historic trade flows: {len(off_target)} of {len(deviations)} routes off their reference, "
+                f"total absolute deviation {sum(abs(dev) for dev in deviations.values()):,.0f} t"
+            )
 
     def get_solution_for_warm_start(self) -> dict[tuple[str, str, str], float]:
         """Extract current solution values in a format suitable for warm-starting next year's LP.

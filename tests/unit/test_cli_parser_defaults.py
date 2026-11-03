@@ -25,6 +25,7 @@ CONFIG_FIELD_OF_DEST = {
     "enable_capacity_policy": "capacity_policy.enabled",
     "credit_validity_years": "capacity_policy.credit_validity_years",
     "cbam_rebate": "carbon_border_export_rebates",
+    "historic_trade_flows": "include_historic_trade_flows",
     "optimization_solver": "optimization_solver",
 }
 # Flags that steer the CLI itself and set no config field

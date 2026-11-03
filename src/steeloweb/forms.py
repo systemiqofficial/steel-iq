@@ -161,6 +161,12 @@ FIELD_EXPLANATIONS: dict[str, str] = {
         "charge on its embedded emissions. Importers' material costs fall by the same amount; the exporting plant's "
         "own carbon cost does not change. Without an active mechanism in the master, ticking it changes nothing."
     ),
+    "include_historic_trade_flows": (
+        "Each route on the master's Historic Trade Flows sheet is pulled towards its reference volume in the trade "
+        "allocation. Every tonne above or below the reference costs that year's penalty, so a route keeps its "
+        "reference only while the penalty outweighs the cost advantage of other routes. A blank or zero penalty "
+        "leaves the route free. Without the sheet in the master, ticking it changes nothing."
+    ),
     "hydrogen_ceiling_percentile": (
         "Caps the levelised cost of hydrogen in each region of the master's country mapping at this percentile of the "
         "region's costs: across its countries for operating plants, and across its grid cells for new plant sites. "
@@ -624,6 +630,14 @@ class ModelRunCreateForm(forms.ModelForm):
         widget=forms.CheckboxInput(attrs={"class": "form-check-input field-connected"}),
     )
 
+    include_historic_trade_flows = forms.BooleanField(
+        label="Include historic trade flows",
+        initial=config_default("include_historic_trade_flows"),
+        required=False,
+        help_text="Steer trade towards the historic trade flows in the master Excel",
+        widget=forms.CheckboxInput(attrs={"class": "form-check-input field-connected"}),
+    )
+
     enable_furnace_group_clustering = forms.BooleanField(
         label="Enable furnace group clustering",
         initial=config_default("enable_furnace_group_clustering"),
@@ -1076,6 +1090,7 @@ class ModelRunCreateForm(forms.ModelForm):
             # Policy Settings
             "use_iron_ore_premiums",
             "include_tariffs",
+            "include_historic_trade_flows",
             "enable_furnace_group_clustering",
             "geographical_clustering_scope",
             "chosen_grid_emissions_scenario",
