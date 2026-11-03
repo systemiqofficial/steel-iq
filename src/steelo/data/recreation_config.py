@@ -137,6 +137,14 @@ FILE_RECREATION_SPECS = {
         dependencies=[],
         description="Trade tariffs from master Excel",
     ),
+    "historic_trade_flows.json": FileRecreationSpec(
+        filename="historic_trade_flows.json",
+        recreate_function="recreate_historic_trade_flows_data",
+        source_type="master-excel",
+        master_excel_sheet="Historic Trade Flows",
+        dependencies=[],
+        description="Historic trade flows and deviation penalties for the trade model (optional sheet)",
+    ),
     "subsidies.json": FileRecreationSpec(
         filename="subsidies.json",
         recreate_function="recreate_subsidy_data",

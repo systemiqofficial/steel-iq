@@ -1,4 +1,5 @@
 import math
+import re
 from pathlib import Path
 from typing import Any, cast
 
@@ -15,6 +16,7 @@ from steelo.domain import (
     PrimaryFeedstock,
     Supplier,
     TradeTariff,
+    HistoricTradeFlows,
     CarbonCostSeries,
     InputCosts,
     RegionEmissivity,
@@ -1673,6 +1675,110 @@ def read_tariffs(tariff_excel_path: str, tariff_sheet_name: str, country_mapping
                 tariffs.append(tariff)
 
     return tariffs
+
+
+HISTORIC_TRADE_FLOWS_COLUMNS = {"from iso3", "to iso3", "commodity", "reference volume [t]"}
+HISTORIC_TRADE_FLOWS_PENALTY_COLUMN = re.compile(r"^penalty (\d{4})$")
+
+
+def read_historic_trade_flows(
+    excel_path: Path,
+    country_mappings: list[CountryMapping],
+    sheet_name: str = "Historic Trade Flows",
+) -> list[HistoricTradeFlows]:
+    """Read the optional historic trade flows sheet from the master Excel file.
+
+    The sheet has one row per directed route and commodity with the columns
+    "from iso3", "to iso3", "commodity", "reference volume [t]" and one
+    "penalty <year>" column per year. Column names are matched case-insensitively.
+
+    Only ISO3 codes are accepted on the route: a trade bloc would copy one
+    reference volume onto every member route and inflate the total.
+
+    Args:
+        excel_path: Path to the master Excel file.
+        country_mappings: CountryMapping objects, used to check the ISO3 codes.
+        sheet_name: Name of the sheet (default: "Historic Trade Flows").
+
+    Returns:
+        One HistoricTradeFlows per sheet row, in sheet order; empty when the
+        optional sheet is absent. Blank penalty cells are left out of
+        ``penalty_by_year``.
+
+    Raises:
+        ValueError: On structural problems within a present sheet (missing
+            columns, no penalty columns, blank or unknown ISO3, a route from a
+            country to itself, non-numeric or negative volume or penalty,
+            duplicate route and commodity).
+    """
+    try:
+        df = pd.read_excel(excel_path, sheet_name=sheet_name)
+    except ValueError:
+        logger.info(f"Sheet '{sheet_name}' not found in {excel_path} - historic trade flows not provided")
+        return []
+    df = df.dropna(how="all")
+    df.columns = [str(column).strip().lower() for column in df.columns]
+
+    missing = HISTORIC_TRADE_FLOWS_COLUMNS - set(df.columns)
+    if missing:
+        raise ValueError(f"Sheet '{sheet_name}' is missing required column(s): {sorted(missing)}")
+    penalty_columns = {
+        column: Year(int(match.group(1)))
+        for column in df.columns
+        if (match := HISTORIC_TRADE_FLOWS_PENALTY_COLUMN.match(column))
+    }
+    if not penalty_columns:
+        raise ValueError(f"Sheet '{sheet_name}' has no 'penalty <year>' columns")
+
+    valid_iso3s = {mapping.iso3 for mapping in country_mappings}
+
+    def _number(value: Any, row_num: int, column: str) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"Sheet '{sheet_name}' row {row_num}: '{column}' must be a number, got {value!r}")
+        if number < 0:
+            raise ValueError(f"Sheet '{sheet_name}' row {row_num}: '{column}' must not be negative, got {number}")
+        return number
+
+    flows: list[HistoricTradeFlows] = []
+    seen: set[tuple[str, str, str]] = set()
+    for idx, row in df.iterrows():
+        row_num = int(str(idx)) + 2
+        from_iso3 = "" if pd.isna(row["from iso3"]) else str(row["from iso3"]).strip().upper()
+        to_iso3 = "" if pd.isna(row["to iso3"]) else str(row["to iso3"]).strip().upper()
+        for column, iso3 in (("from iso3", from_iso3), ("to iso3", to_iso3)):
+            if iso3 not in valid_iso3s:
+                raise ValueError(
+                    f"Sheet '{sheet_name}' row {row_num}: '{column}' must be a known ISO3 code, got {iso3!r}"
+                )
+        if from_iso3 == to_iso3:
+            raise ValueError(
+                f"Sheet '{sheet_name}' row {row_num}: route from {from_iso3} to itself is not a trade flow"
+            )
+        if pd.isna(row["commodity"]):
+            raise ValueError(f"Sheet '{sheet_name}' row {row_num}: commodity must not be blank")
+
+        flow = HistoricTradeFlows(
+            from_iso3=from_iso3,
+            to_iso3=to_iso3,
+            commodity=normalize_product_name(str(row["commodity"])),
+            reference_volume=_number(row["reference volume [t]"], row_num, "reference volume [t]"),
+            penalty_by_year={
+                year: _number(row[column], row_num, column)
+                for column, year in penalty_columns.items()
+                if not pd.isna(row[column])
+            },
+        )
+        if flow.key in seen:
+            raise ValueError(
+                f"Sheet '{sheet_name}' row {row_num}: duplicate route {from_iso3}->{to_iso3} for {flow.commodity}"
+            )
+        seen.add(flow.key)
+        flows.append(flow)
+
+    logger.info(f"Successfully read {len(flows)} historic trade flows from '{sheet_name}'")
+    return flows
 
 
 def read_capex_and_learning_rate_data(

@@ -541,6 +541,7 @@ class SimulationConfig:
                 capacity_pool_provinces_path=fixtures_dir / "capacity_pool_provinces.json",
                 capacity_pool_technologies_path=fixtures_dir / "capacity_pool_technologies.json",
                 capacity_pool_opening_credits_path=fixtures_dir / "capacity_pool_opening_credits.json",
+                historic_trade_flows_path=fixtures_dir / "historic_trade_flows.json",
                 current_simulation_year=int(self.start_year),
             )
 

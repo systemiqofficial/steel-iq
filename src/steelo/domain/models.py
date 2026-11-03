@@ -7476,6 +7476,70 @@ class TradeTariff:
         return self.tariff_name == other.tariff_name
 
 
+class HistoricTradeFlows:
+    """Historic bilateral trade flow that the trade model is steered towards.
+
+    One row of the master Excel ``Historic Trade Flows`` sheet: a reference volume
+    on a directed route for one commodity, with a penalty per year for deviating
+    from it. Penalties typically fall to zero over the first simulation years, so
+    the trade model starts close to observed trade and is then left free.
+
+    Args:
+        from_iso3: ISO3 code of the exporting country.
+        to_iso3: ISO3 code of the importing country.
+        commodity: Normalised commodity name (e.g., "steel", "iron").
+        reference_volume: Historic trade volume on the route in tonnes.
+        penalty_by_year: Deviation penalty per year. Years left blank in the
+            sheet are absent here.
+
+    Example:
+        >>> flow = HistoricTradeFlows(
+        ...     from_iso3="CHN",
+        ...     to_iso3="DEU",
+        ...     commodity="steel",
+        ...     reference_volume=100_000.0,
+        ...     penalty_by_year={Year(2025): 1000.0, Year(2026): 900.0},
+        ... )
+        >>> flow.get_penalty(Year(2026))
+        900.0
+
+    Notes:
+        - Flows are directional: from_iso3 → to_iso3.
+        - A route and commodity appear at most once (enforced by the reader).
+    """
+
+    def __init__(
+        self,
+        from_iso3: str,
+        to_iso3: str,
+        commodity: str,
+        reference_volume: float,
+        penalty_by_year: dict[Year, float],
+    ) -> None:
+        self.from_iso3 = from_iso3
+        self.to_iso3 = to_iso3
+        self.commodity = commodity
+        self.reference_volume = reference_volume
+        self.penalty_by_year = penalty_by_year
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        return (self.from_iso3, self.to_iso3, self.commodity)
+
+    def get_penalty(self, year: Year) -> float | None:
+        """Return the deviation penalty for the year, or None when the sheet leaves it blank."""
+        return self.penalty_by_year.get(year)
+
+    def __repr__(self) -> str:
+        return f"HistoricTradeFlows: <{self.from_iso3}->{self.to_iso3} {self.commodity} {self.reference_volume:,.0f} t>"
+
+    def __hash__(self):
+        return hash(self.key)
+
+    def __eq__(self, other) -> bool:
+        return isinstance(other, HistoricTradeFlows) and self.key == other.key
+
+
 class Subsidy:
     """Financial subsidy reducing costs for specific technologies and regions.
 
@@ -7951,6 +8015,8 @@ class Environment:
 
         # Initialize trade tariffs as empty list
         self.trade_tariffs: list[TradeTariff] = []
+        # Historic trade flows the trade model is steered towards (optional input, empty when not provided)
+        self.historic_trade_flows: list[HistoricTradeFlows] = []
         # Initialize legal process connectors as empty list
         self.legal_process_connectors: list[LegalProcessConnector] = []
         # Initialize dynamic feedstocks as empty dict
@@ -10479,6 +10545,9 @@ class Environment:
 
     def set_trade_tariffs(self, trade_tariffs: list[TradeTariff]) -> None:
         self.trade_tariffs = trade_tariffs
+
+    def set_historic_trade_flows(self, historic_trade_flows: list[HistoricTradeFlows]) -> None:
+        self.historic_trade_flows = historic_trade_flows
 
     def set_legal_process_connectors(self, legal_process_connectors: list[LegalProcessConnector]) -> None:
         self.legal_process_connectors = legal_process_connectors
