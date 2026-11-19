@@ -1,19 +1,82 @@
 import copy
 import logging
+import math
 from typing import Any
 import networkx as nx
-from collections import deque
 from steelo.adapters.repositories.in_memory_repository import (
     PlantInMemoryRepository,
 )
+from steelo.domain.calculate_costs import ENERGY_FEEDSTOCK_KEYS
 from steelo.domain.models import PrimaryFeedstock, FurnaceGroup, TransportKPI
-from steelo.domain.trade_modelling.trade_lp_modelling import Allocations, ProcessType
+from steelo.domain.trade_modelling.trade_lp_modelling import Allocations, ProcessType, potential_tariff_keys
 from steelo.domain.constants import LP_TOLERANCE, IRON_PRODUCTS, Commodities
 from steelo.domain import diagnostics as diag
 from steelo.utilities.utils import normalize_name
 
 
 # logging.getLogger().setLevel(logging.WARNING)  # Commented out to avoid setting root logger
+
+
+def _required_quantity_by_charge(fg) -> dict[str, float]:
+    """Map each metallic charge of the FG's chosen-reductant feedstock rows to its req_qty.
+
+    Raises if two rows for the same charge disagree — the snapshot conversion would
+    otherwise silently use whichever row happened to come last."""
+    req_by_charge: dict[str, float] = {}
+    for feedstock in fg.effective_primary_feedstocks:
+        if not isinstance(feedstock.metallic_charge, str):
+            continue
+        charge = feedstock.metallic_charge.lower()
+        req_qty = feedstock.required_quantity_per_ton_of_product
+        if charge in req_by_charge and req_by_charge[charge] != req_qty:
+            raise ValueError(
+                f"Furnace group {fg.furnace_group_id} has conflicting required_quantity_per_ton_of_product "
+                f"values for metallic charge '{charge}': {req_by_charge[charge]} vs {req_qty}"
+            )
+        req_by_charge[charge] = req_qty
+    return req_by_charge
+
+
+def _energy_intensity_by_charge(fg) -> dict[str, dict[str, float]]:
+    """Per-charge carrier quantities per tonne of product (energy requirements plus
+    energy-like secondary feedstocks), keyed by normalised carrier name."""
+    intensities: dict[str, dict[str, float]] = {}
+    for feedstock in fg.effective_primary_feedstocks:
+        if not isinstance(feedstock.metallic_charge, str):
+            continue
+        carriers: dict[str, float] = {}
+        for source in (feedstock.energy_requirements or {}, feedstock.secondary_feedstock or {}):
+            for carrier, amount in source.items():
+                normalized = normalize_name(carrier)
+                if normalized in ENERGY_FEEDSTOCK_KEYS:
+                    carriers[normalized] = carriers.get(normalized, 0.0) + amount
+        intensities[feedstock.metallic_charge.lower()] = carriers
+    return intensities
+
+
+def _ensure_material_shares(materials: dict[str, dict[str, float]]) -> None:
+    """Stamp each material entry with demand_share_pct = demand / product volume (input
+    tonnes per tonne of product), the weight the cost-breakdown product-share maths needs."""
+    if not materials:
+        return
+    product_volume = None
+    for values in materials.values():
+        pv = values.get("product_volume")
+        if isinstance(pv, (int, float)) and pv > 0:
+            product_volume = float(pv)
+            break
+    if product_volume is None or product_volume <= 0:
+        total_output = sum(float(v.get("product_volume") or 0.0) for v in materials.values())
+        if total_output > 0:
+            product_volume = total_output
+        else:
+            demand_sum = sum(float(v.get("demand") or 0.0) for v in materials.values())
+            product_volume = demand_sum if demand_sum > 0 else None
+    if not product_volume or product_volume <= 0:
+        return
+    for values in materials.values():
+        demand = float(values.get("demand") or 0.0)
+        values["demand_share_pct"] = demand / product_volume
 
 
 class TM_PAM_connector:
@@ -43,8 +106,9 @@ class TM_PAM_connector:
 
         Attributes Created:
             flat_feedstocks_dict: Flattened dict for O(1) feedstock lookup by name.
-            feedstock_energy_requirements: Energy requirements per feedstock type.
-            processing_energy_cost: Energy costs (total + carrier breakdown) by furnace group and commodity.
+            processing_energy_cost: Energy costs (total + carrier breakdown) by furnace group and
+                commodity, in USD per tonne of metallic INPUT (converted from the FG's per-tonne-of-
+                product energy_vopex dicts using each charge's required_quantity_per_ton_of_product).
             chosen_reductant: Reductant choice for each furnace group.
             transport_costs: Dict mapping (from_iso, to_iso, commodity) to cost.
             iron_furnaces: List of furnace group IDs producing iron.
@@ -61,28 +125,39 @@ class TM_PAM_connector:
                 per_feed_energy: dict[str, dict[str, dict[str, float] | float]] = {}
                 feed_totals = getattr(fg, "energy_vopex_by_input", {}) or {}
                 feed_breakdowns = getattr(fg, "energy_vopex_breakdown_by_input", {}) or {}
+                req_by_charge = _required_quantity_by_charge(fg) if feed_totals else {}
                 for commodity, total_cost in feed_totals.items():
-                    normalized_commodity = str(commodity).lower()
-                    breakdown = feed_breakdowns.get(commodity) or feed_breakdowns.get(str(commodity).lower()) or {}
-                    normalized_breakdown = {normalize_name(carrier): float(cost) for carrier, cost in breakdown.items()}
+                    if not isinstance(commodity, str):
+                        continue
+                    normalized_commodity = commodity.lower()
+                    # energy_vopex_* values are USD per tonne of product; edge volumes flow in
+                    # metallic-input tonnes, so convert here — once — to USD per tonne of input.
+                    req_qty = req_by_charge.get(normalized_commodity)
+                    if not req_qty:
+                        raise ValueError(
+                            f"Furnace group {fg.furnace_group_id} carries energy cost for metallic charge "
+                            f"'{commodity}' but has no effective primary feedstock row with a "
+                            "required_quantity_per_ton_of_product to convert it with"
+                        )
+                    breakdown = feed_breakdowns.get(commodity) or feed_breakdowns.get(normalized_commodity) or {}
+                    normalized_breakdown = {
+                        normalize_name(carrier): float(cost) / req_qty for carrier, cost in breakdown.items()
+                    }
+                    if float(total_cost) and not normalized_breakdown:
+                        raise ValueError(
+                            f"Furnace group {fg.furnace_group_id} has energy cost for metallic charge "
+                            f"'{commodity}' but no per-carrier breakdown to book it by"
+                        )
                     per_feed_energy[normalized_commodity] = {
-                        "total": float(total_cost),
+                        "total": float(total_cost) / req_qty,
                         "carriers": normalized_breakdown,
                     }
                 self.processing_energy_cost[fg.furnace_group_id] = per_feed_energy
                 self.chosen_reductant[fg.furnace_group_id] = fg.chosen_reductant
         self.flat_feedstocks_dict = {}
-        self.feedstock_energy_requirements = {}
         for _key, items in self.dynamic_feedstocks.items():
             for entry in items:
-                name_lower = entry.name.lower()
-                self.flat_feedstocks_dict[name_lower] = entry
-                self.feedstock_energy_requirements[name_lower] = entry.energy_requirements
-
-        self.plants = [p.plant_id for p in plants.list()]
-        # self.furnaces = [fg for p in plants.list() for fg in p.furnace_groups]
-
-        self.plants_repo = plants
+                self.flat_feedstocks_dict[entry.name.lower()] = entry
 
         # Store transport costs in a dictionary for quick lookup
         self.transport_costs: dict[tuple[str, str, str], float] = {}
@@ -129,8 +204,9 @@ class TM_PAM_connector:
         """Retrieve tariff cost between two countries for a specific commodity.
 
         Supports wildcard keys: checks exact match first, then wildcard source,
-        wildcard destination, and wildcard commodity. All matching tariffs are summed,
-        mirroring the LP's ``return_potential_tariff_keys`` logic.
+        wildcard destination, and wildcard commodity, plus the "iron" family keys for
+        iron products. All matching tariffs are summed, using the same
+        ``potential_tariff_keys`` as the LP.
 
         Args:
             from_iso: Source country ISO3 code.
@@ -140,104 +216,23 @@ class TM_PAM_connector:
         Returns:
             Tariff cost per ton in USD. Returns 0.0 if no tariffs apply.
         """
-        comm = commodity.lower()
         total = 0.0
-        for key in [
-            (from_iso, to_iso, comm),
-            ("*", to_iso, comm),
-            (from_iso, "*", comm),
-            (from_iso, to_iso, "*"),
-        ]:
+        for key in potential_tariff_keys(from_iso, to_iso, commodity.lower()):
             total += self.tariff_taxes.get(key, 0.0)
         return total
 
-    def process_energy_cost(
-        self,
-        furnace: str,
-        process: str,
-    ):
-        """Calculate processing energy cost for a furnace using a specific feedstock process.
-
-        Computes the total energy cost by multiplying each energy carrier requirement
-        (electricity, natural gas, hydrogen, etc.) by plant-specific or global energy prices.
+    def get_carbon_border_cost(self, from_pc, to_pc, commodity) -> float:
+        """Carbon border adjustment on one arc in USD/t; an arc without a recorded charge carries none.
 
         Args:
-            furnace: Furnace group ID string (format: "plantid_furnacegroupid").
-            process: Process/feedstock name (e.g., "iron_ore", "scrap_steel") used to
-                lookup energy requirements from `self.flat_feedstocks_dict`.
+            from_pc: Source process centre of the arc.
+            to_pc: Destination process centre of the arc.
+            commodity: Commodity shipped on the arc.
 
         Returns:
-            Total processing energy cost per ton of material processed (USD/ton).
-            Returns 0.0 if furnace plant not found or process not in feedstock dict.
-
-        Notes:
-            - Uses plant-specific energy costs if available (from plant.energy_costs).
-            - Falls back to global energy prices if plant-specific costs unavailable.
-            - Energy requirements are defined per feedstock type in PrimaryFeedstock objects.
+            The recorded adjustment (negative for an export rebate), or 0.0 when the arc has none.
         """
-        global_cost_dict = dict(
-            natural_gas=1.05506 * 6, electricity=0.150, coke=0.05, pci=0, hydrogen=6.61, bio_pci=0.05, coal=98.6
-        )
-
-        process_energy_cost = 0.0
-        plant_id = furnace.split("_")[0]
-        if plant_id not in self.plants:
-            return 0
-        if process not in self.flat_feedstocks_dict:
-            return 0
-
-        p = self.plants_repo.get(plant_id)
-        plant_energy_cost = p.energy_costs
-        # p.get_energy_costs() # THis function doesn't exist but let's get it.
-        for key, value in self.feedstock_energy_requirements[process].items():
-            # if the plant has the attribute
-            if hasattr(plant_energy_cost, normalize_name(key)):
-                process_energy_cost += getattr(plant_energy_cost, normalize_name(key)) * value
-            else:
-                # logging.debug(f"Key {key} not found in global cost dict or plant")
-
-                process_energy_cost += float(global_cost_dict[normalize_name(key)]) * value
-        return process_energy_cost
-
-    def calculate_allocations_for_graph(
-        self,
-        allocation_attr="allocations",
-        volume_attr="volume",
-        effectiveness_attr="process_efficiency",
-        commodity_attr="commodity",
-    ):
-        """Compute input allocations from output volumes using process efficiencies.
-
-        For each edge in the graph, calculates the required input quantity by dividing
-        the shipped volume by the process efficiency (yield). This converts output volumes
-        to input requirements for cost accounting.
-
-        Args:
-            allocation_attr: Edge attribute name to store computed allocation values.
-            volume_attr: Edge attribute name containing shipped/output volumes.
-            effectiveness_attr: Edge attribute name for process efficiency/yield (output/input ratio).
-            commodity_attr: Edge attribute name for commodity identifier.
-
-        Side Effects:
-            Updates `self.G` edges with `allocation_attr` values = volume / efficiency.
-
-        Example:
-            If 100 tons steel shipped with 0.95 efficiency → allocation = 100/0.95 = 105.3 tons input.
-        """
-        G = self.G.copy()
-        for edge in G.edges(keys=True, data=True):
-            from_node, to_node, commodity, data = edge
-            if volume_attr in data:
-                volume = data[volume_attr]
-                effectiveness = data.get(effectiveness_attr, 1)
-                if effectiveness is None:
-                    effectiveness = 1
-                # Calculate the allocation based on the volume and effectiveness
-                allocation_value = volume / effectiveness if effectiveness > 0 else 0
-                if commodity_attr in data:
-                    commodity = data[commodity_attr]
-                G[from_node][to_node][commodity][allocation_attr] = allocation_value
-        self.G = G.copy()
+        return self.carbon_border_charges.get((from_pc, to_pc, commodity), 0.0)
 
     def create_graph(self, solved_trade_allocations):
         """
@@ -269,7 +264,8 @@ class TM_PAM_connector:
         Notes
         -----
         - Uses `self.chosen_reductant` to name reductant-specific processes.
-        - Uses `self.processing_energy_cost` to fetch energy costs per process.
+        - Uses `self.processing_energy_cost` to fetch energy costs per process (USD per
+          tonne of metallic input, matching the input-tonne edge volumes).
         - Uses `self.flat_feedstocks_dict` to lookup primary outputs and efficiencies.
         """
         logger = logging.getLogger(f"{__name__}.create_graph")
@@ -277,6 +273,8 @@ class TM_PAM_connector:
         # Store tariff taxes for edge attribute lookup
         self.tariff_taxes: dict[tuple[str, str, str], float] = solved_trade_allocations.tariff_taxes or {}
         logger.debug("[TARIFF] Loaded %d tariff entries", len(self.tariff_taxes))
+        self.carbon_border_charges: dict = solved_trade_allocations.carbon_border_charges or {}
+        logger.debug("[CBAM] Loaded %d charged arcs", len(self.carbon_border_charges))
 
         # Initialize an empty directed multigraph
         self.G = nx.MultiDiGraph()
@@ -319,6 +317,8 @@ class TM_PAM_connector:
                 "transport_cost": self.get_transport_cost(from_pc.location.iso3, to_pc.location.iso3, commodity),
                 # 3. Tariff cost from LP tariff taxes (import/export duties)
                 "tariff_cost": self.get_tariff_cost(from_pc.location.iso3, to_pc.location.iso3, commodity),
+                # 3b. Carbon border adjustment recorded by the LP on this arc, keyed by the same objects
+                "carbon_border_cost": self.get_carbon_border_cost(from_pc, to_pc, comm),
                 # 4. Processing energy cost, if defined for this destination
                 "processing_energy_cost": total_energy_cost,
                 "processing_energy_breakdown": energy_breakdown,
@@ -355,6 +355,7 @@ class TM_PAM_connector:
                     product_cost={},
                     unit_cost={},
                     own_unit_cost=float(from_pc.production_cost or 0.0),
+                    own_emission_intensity=float(from_pc.emission_intensity),
                 )
 
             # Add the destination node, initializing its attrs with same cost logic
@@ -362,14 +363,13 @@ class TM_PAM_connector:
             if to_pc.process.type == ProcessType.SUPPLY:
                 self.G.add_node(
                     to_name,
-                    process=process,
                     allocations={},
                     export={},
                     unit_cost={},
                     product_cost=to_pc.production_cost,
                 )
             else:
-                self.G.add_node(to_name, process=process, allocations={}, export={}, unit_cost={}, product_cost={})
+                self.G.add_node(to_name, allocations={}, export={}, unit_cost={}, product_cost={})
 
             # Finally, add the directed edge with all computed attributes
             self.G.add_edge(from_name, to_name, key=commodity, **edge_attrs)  # allow parallel edges keyed by commodity
@@ -429,43 +429,57 @@ class TM_PAM_connector:
 
         Side Effects
         ------------
-        - Reads from and then replaces `self.G` with a new MultiDiGraph containing:
-            1. Per-commodity cumulative costs in `node[source_attr]` (a dict).
-            2. Per-commodity unit costs in `node[unit_cost_attr]`.
-        - Prints the number of edges processed (for debugging).
-        - Prints each node's computed unit cost (for debugging).
+        Mutates `self.G` in place:
+            1. Per-commodity input costs accumulated in `node[allocation_attr]`.
+            2. Per-commodity export volumes in `node[export_attr]`.
+            3. Per-commodity unit costs in `node[unit_cost_attr]`.
 
         Notes
         -----
-        - Assumes `self.G` is a DAG (no cycles), so BFS/topological layers make sense.
+        - Requires `self.G` to be a DAG; `nx.topological_sort` raises on cycles.
         - Skips any sink node (no outgoing edges) in propagation phase.
         - Leaves zero-volume edges effectively ignored in normalization.
         """
         logger = logging.getLogger(f"{__name__}.propage_cost_forward_by_layers_and_normalize")
-        # Make a copy so we don't mutate the original in the middle of traversal
-        G = self.G.copy()
-
-        # Identify “roots” = nodes with zero in-degree
-        roots = [n for n in G.nodes if G.in_degree(n) == 0]
-
-        # BFS queue seeded with roots; track visited to avoid repeats
-        q = deque(roots)
-        seen = set(roots)
+        G = self.G
         edge_count = 0
 
-        # 1) Propagate costs forward layer by layer
-        while q:
-            u = q.popleft()
+        # Topological order guarantees a node is processed only after ALL of its suppliers
+        # have pushed costs into it — BFS discovery order does not, and made downstream
+        # costs depend on the allocation dict's insertion order on multi-tier chains.
+        for u in nx.topological_sort(G):
             node_cost = G.nodes[u].get(source_attr, {})  # may be dict by commodity
             unit_cost = {}
+
+            # A production node with outgoing flows but no booked inputs prices its
+            # exports at own_unit_cost alone — a balanced LP should never produce one.
+            if G.in_degree(u) == 0 and G.out_degree(u) > 0 and "own_unit_cost" in G.nodes[u]:
+                logger.warning(
+                    "Production node %s ships with no booked inputs; outgoing flows carry only its own unit cost",
+                    u,
+                )
 
             if allocation_attr in G.nodes[u]:
                 # Initialize export dict if it doesn't exist
                 if export_attr not in G.nodes[u]:
                     G.nodes[u][export_attr] = {}
                 # Accumulate export volumes by commodity
-                for src, v, comm, edata in self.G.out_edges(u, keys=True, data=True):
+                for src, v, comm, edata in G.out_edges(u, keys=True, data=True):
                     G.nodes[u][export_attr][comm] = G.nodes[u][export_attr].get(comm, 0) + edata.get(volume_attr, 0)
+            # Upstream embedded emissions and carbon paid per tonne of this node's product: the inbound
+            # totals spread over everything it ships (multi-output nodes normalise by total export)
+            inbound = G.nodes[u].get(allocation_attr, {})
+            total_export = sum(G.nodes[u].get(export_attr, {}).values())
+            if G.in_degree(u) > 0 and total_export > 0:
+                up_e = sum(alloc["EmbeddedEmissions"] for alloc in inbound.values()) / total_export
+                up_c = sum(alloc["CarbonPaid"] for alloc in inbound.values()) / total_export
+            else:
+                up_e, up_c = 0.0, 0.0
+            G.nodes[u]["upstream_emission_intensity"] = up_e
+            G.nodes[u]["upstream_carbon_cost_paid"] = up_c
+            # Suppliers carry neither attribute and contribute nothing of their own
+            own_e = float(G.nodes[u].get("own_emission_intensity", 0.0))
+            own_c = float(G.nodes[u].get("own_unit_cost", 0.0))
             # If G[u] is also a to-node
             # For each outgoing edge (u → v) carrying commodity `comm`
             for _, v, comm, edata in G.out_edges(u, keys=True, data=True):
@@ -494,16 +508,19 @@ class TM_PAM_connector:
                     # Multi-output process: use total export volume
                     export_volume_at_u = sum(export.values())
                 else:
-                    # Single-output process or supplier: use commodity-specific volume
+                    # Single-output process or supplier: use commodity-specific volume.
+                    # Suppliers never build an export dict and their production_cost is
+                    # already per-unit, so the 1.0 default is the per-unit pass-through,
+                    # not a fallback.
                     export_volume_at_u = export.get(comm, 1.0)
 
                 per_unit_base = base_cost / export_volume_at_u
                 # Embed producing furnaces' own carbon onto outgoing flows. Suppliers
-                # (root nodes) are skipped — their cost already enters via base_cost.
-                if G.in_degree(u) > 0:
-                    own = G.nodes[u].get("own_unit_cost")
-                    if own:
-                        per_unit_base += float(own)
+                # never carry own_unit_cost, so no gate on in-degree is needed — and a
+                # production node without booked inputs must still price its own carbon.
+                own = G.nodes[u].get("own_unit_cost")
+                if own:
+                    per_unit_base += float(own)
                 unit_cost.update({comm: per_unit_base})
                 if G.out_degree(v) == 0:
                     # print(f"Skipping sink node {v} with no outgoing edges")
@@ -513,7 +530,10 @@ class TM_PAM_connector:
                 # We want to track the material cost EXCLUDING the current step's energy
                 volume = edata.get(volume_attr, 0.0)
                 material_tariff_transportation_cost = (
-                    per_unit_base + edata.get(transport_attr, 0.0) + edata.get("tariff_cost", 0.0)
+                    per_unit_base
+                    + edata.get(transport_attr, 0.0)
+                    + edata.get("tariff_cost", 0.0)
+                    + edata.get("carbon_border_cost", 0.0)
                 ) * volume
                 current_step_energy_cost = edata.get(process_attr, 0.0) * volume
                 edge_cost = material_tariff_transportation_cost + current_step_energy_cost
@@ -568,111 +588,27 @@ class TM_PAM_connector:
                             ],
                         )
 
-                # Initialize the target node's cost dict if needed
-                if source_attr not in G.nodes[v] or not isinstance(G.nodes[v][source_attr], dict):
-                    G.nodes[v][source_attr] = {}
-                    G.nodes[v][allocation_attr] = {}
-
                 # Accumulate cost and volume
                 # Store both total cost and material cost (excluding current step's energy)
                 # MaterialCost includes upstream material + ALL upstream costs
                 # (including upstream energy) + current transport + tariffs
                 # EXCLUDES the current step's processing energy
-                prev = G.nodes[v][allocation_attr].get(comm, {"Cost": 0.0, "MaterialCost": 0.0, "Volume": 0.0})
+                prev = G.nodes[v][allocation_attr].get(
+                    comm,
+                    {"Cost": 0.0, "MaterialCost": 0.0, "Volume": 0.0, "EmbeddedEmissions": 0.0, "CarbonPaid": 0.0},
+                )
                 prev["Cost"] += edge_cost  # Total cost including current step's energy
                 prev["MaterialCost"] += material_tariff_transportation_cost  # Excludes current step's energy only
                 prev["Volume"] += volume
+                # tCO2 and USD carried into v on this edge: the source's own stage plus everything upstream
+                # of it, and the border charge paid on the edge itself
+                prev["EmbeddedEmissions"] += (own_e + up_e) * volume
+                prev["CarbonPaid"] += (own_c + up_c + edata.get("carbon_border_cost", 0.0)) * volume
                 G.nodes[v][allocation_attr][comm] = prev
-                G.nodes[v][source_attr][comm] = prev["Cost"]
-
-                # For multi-output processes (e.g., BF producing both hot_metal and pig_iron),
-                # allocate the total input cost proportionally across all output commodities
-                # based on their respective volumes, ensuring equal per-unit costs
-                output_edges = list(G.out_edges(v, keys=True, data=True))
-                if output_edges:
-                    # Calculate total output volume across all commodities
-                    total_output_volume = sum(edge_data.get(volume_attr, 0.0) for _, _, _, edge_data in output_edges)
-
-                    if total_output_volume > 0:
-                        # Allocate cost proportionally to each output commodity
-                        for _, _, out_comm, edge_data in output_edges:
-                            out_volume = edge_data.get(volume_attr, 0.0)
-                            # Cost for this output = (total input cost) × (this output volume / total output volume)
-                            allocated_cost = prev["Cost"] * (out_volume / total_output_volume)
-                            G.nodes[v][source_attr][out_comm] = allocated_cost
-
-                # Enqueue v if not yet visited
-                if v not in seen:
-                    seen.add(v)
-                    q.append(v)
 
             G.nodes[u][unit_cost_attr].update(unit_cost)
-            # print(f"Node {u} unit costs: {unit_cost}")
 
         logger.info(f"Processed {edge_count} edges")
-
-    def validate_edge_attributes(
-        self,
-        source_attr="product_cost",
-        transport_attr="transport_cost",
-        process_attr="processing_energy_cost",
-        allocation_attr="allocations",
-        volume_attr="volume",
-        product_attr="output",
-        effeciency_attr="process_efficiency",
-        unit_cost_attr="unit_cost",
-    ):
-        """Validate presence of required attributes on graph edges before cost propagation.
-
-        Counts how many edges have each expected attribute (present, missing, or None)
-        to ensure the graph is properly constructed before running cost calculations.
-
-        Args:
-            source_attr: Node attribute for upstream product cost.
-            transport_attr: Edge attribute for transportation cost.
-            process_attr: Edge attribute for processing energy cost.
-            allocation_attr: Node attribute for allocations dict.
-            volume_attr: Edge attribute for shipment volume.
-            product_attr: Edge attribute for output commodity name.
-            effeciency_attr: Edge attribute for process efficiency.
-            unit_cost_attr: Node attribute for unit cost.
-
-        Returns:
-            None. Currently logs attribute presence counts internally (debug level).
-
-        Notes:
-            This is primarily for debugging/validation during development.
-            No exceptions raised - missing attributes may cause issues in propagation.
-        """
-        necessary_attributes = [
-            source_attr,
-            transport_attr,
-            process_attr,
-            allocation_attr,
-            volume_attr,
-            product_attr,
-            effeciency_attr,
-            unit_cost_attr,
-        ]
-        attribute_counts = {attr: {"present": 0, "missing": 0, "none": 0} for attr in necessary_attributes}
-
-        for _, _, comm, edge_data in self.G.edges(keys=True, data=True):
-            for attr in necessary_attributes:
-                if attr in edge_data:
-                    if edge_data[attr] is None:
-                        attribute_counts[attr]["none"] += 1
-                    else:
-                        attribute_counts[attr]["present"] += 1
-                else:
-                    attribute_counts[attr]["missing"] += 1
-
-        for attr, counts in attribute_counts.items():
-            # logging.debug(
-            #     f"Attribute '{attr}': {counts['present']} edges have it, "
-            #     f"{counts['missing']} edges don't have it, "
-            #     f"{counts['none']} edges have it as None."
-            # )
-            pass
 
     def set_up_network_and_propagate_costs(
         self,
@@ -698,8 +634,7 @@ class TM_PAM_connector:
             - Computes and stores unit costs at each node.
 
         Notes:
-            Calls in sequence: create_graph() → calculate_allocations_for_graph() →
-            validate_edge_attributes() → propage_cost_forward_by_layers_and_normalize().
+            Calls in sequence: create_graph() → propage_cost_forward_by_layers_and_normalize().
         """
         logger = logging.getLogger(f"{__name__}.set_up_network_and_propagate_costs")
         logger.debug(f"[NETWORK] Setting up network with {len(solved_trade_allocations.allocations)} total allocations")
@@ -729,11 +664,6 @@ class TM_PAM_connector:
                     "Cost propagation requires a directed acyclic graph (DAG)."
                 )
 
-        # 1.1) Calculate the allocations for the graph
-        self.validate_edge_attributes()
-        self.calculate_allocations_for_graph()
-        # 1.5) Validate the edge attributes before propagation
-        self.validate_edge_attributes()
         # 2) Propagate the costs forward
         self.propage_cost_forward_by_layers_and_normalize()
 
@@ -773,50 +703,6 @@ class TM_PAM_connector:
                 fg.set_allocated_volumes(0.0)
                 logger.debug(f"[ALLOCATION] FG {fg.furnace_group_id}: allocated_volumes = 0.0 (no outgoing edges)")
 
-    def extract_transportation_costs(
-        self,
-        furnace_groups: list[FurnaceGroup],
-        transport_costs_attr="transport_cost",
-        commodity_attr="commodity",
-        allocations_attr="allocations",
-    ) -> dict[str, list[dict[str, float]]]:
-        """Extract detailed transportation cost data for each furnace group's incoming shipments.
-
-        Collects all inbound edges to each furnace group and extracts their transport costs,
-        allocations, and commodity information for detailed cost accounting.
-
-        Args:
-            furnace_groups: List of FurnaceGroup objects to extract data for.
-            transport_costs_attr: Edge attribute name for transport cost (default: "transport_cost").
-            commodity_attr: Edge attribute name for commodity identifier (default: "commodity").
-            allocations_attr: Edge attribute name for allocation volume (default: "allocations").
-
-        Returns:
-            Dictionary mapping furnace_group_id to list of dicts, where each dict contains:
-                - "source": Source node name
-                - allocations_attr: Allocation volume value
-                - commodity_attr: Commodity name
-                - transport_costs_attr: Transport cost value
-
-        Notes:
-            Returns empty list for furnaces not found in graph.
-        """
-        _test_this: dict[str, list[dict[str, float]]] = {}
-        for fg in furnace_groups:
-            if self.G is not None and fg.furnace_group_id in self.G.nodes:
-                _test_this[fg.furnace_group_id] = []
-                ingoing_edges = list(self.G.in_edges(fg.furnace_group_id, data=True))
-                for source, recipient, edge_data in ingoing_edges:
-                    _test_this[recipient].append(
-                        {
-                            "source": source,
-                            allocations_attr: edge_data[allocations_attr],
-                            commodity_attr: edge_data[commodity_attr],
-                            transport_costs_attr: edge_data[transport_costs_attr],
-                        }
-                    )
-        return _test_this
-
     def update_furnace_group_utilisation(self, furnace_groups: list[FurnaceGroup], volume_attribute="volume"):
         """Calculate and set utilization rates for furnace groups based on allocated volumes.
 
@@ -833,17 +719,58 @@ class TM_PAM_connector:
             - Logs debug warning if capacity is 0.
 
         Notes:
-            - Utilization rate is capped between 0.0 and capacity (no explicit cap applied).
+            - Utilization rate is clamped to at most 1.0; an allocation above capacity is a
+              solver anomaly and is logged as a warning.
             - Zero-capacity furnaces get utilization_rate = 0.
         """
         logger = logging.getLogger(f"{__name__}.update_furnace_group_utilisation")
         self.update_exported_volumes(furnace_groups=furnace_groups, volume_attribute=volume_attribute)
         for fg in furnace_groups:
-            fg.utilization_rate = fg.allocated_volumes / fg.capacity if fg.capacity > 0 else 0
+            raw_rate = fg.allocated_volumes / fg.capacity if fg.capacity > 0 else 0
+            if raw_rate > 1.0:
+                logger.warning(
+                    f"LP allocated {fg.allocated_volumes:,.0f} t to furnace group {fg.furnace_group_id} "
+                    f"with capacity {fg.capacity:,.0f} t (utilisation {raw_rate:.3f}); clamping to 1.0"
+                )
+            fg.utilization_rate = min(1.0, raw_rate)
             if fg.capacity <= 0:
                 # raise Warning(f"Furnace group capacity is 0 for {fg.furnace_group_id}")
                 logger.debug(
                     f"Furnace group capacity is 0 for {fg.furnace_group_id} \n and allocation is {fg.allocated_volumes}"
+                )
+
+    def update_furnace_group_embedded_carbon(self, furnace_groups: list[FurnaceGroup]) -> None:
+        """Copy the propagated upstream emission intensity and carbon paid onto each furnace group.
+
+        Args:
+            furnace_groups: Furnace groups to update from their graph nodes.
+
+        Notes:
+            Both values are per tonne of the furnace group's product and describe what arrived on its
+            inbound flows this year; the next LP set-up reads them as last year's realised state. A
+            furnace group absent from the graph, without inbound edges, or idle carries 0.0 for both
+            and no ``upstream_carbon_year``, so Environment.fill_missing_upstream_embedded_carbon gives
+            it its peers' average at the next set-up; an observed one is stamped with this year.
+        """
+        logger = logging.getLogger(f"{__name__}.update_furnace_group_embedded_carbon")
+        graph = self.G
+        for fg in furnace_groups:
+            node_id = fg.furnace_group_id
+            if graph is None or node_id not in graph.nodes or graph.in_degree(node_id) == 0 or fg.utilization_rate <= 0:
+                fg.upstream_emission_intensity = 0.0
+                fg.upstream_carbon_cost_paid = 0.0
+                fg.upstream_carbon_year = None
+                continue
+            node = graph.nodes[node_id]
+            fg.upstream_emission_intensity = node["upstream_emission_intensity"]
+            fg.upstream_carbon_cost_paid = node["upstream_carbon_cost_paid"]
+            fg.upstream_carbon_year = self.current_year
+            if fg.upstream_emission_intensity or fg.upstream_carbon_cost_paid:
+                logger.debug(
+                    "fg=%s upstream_emission_intensity=%.4f upstream_carbon_cost_paid=%.2f",
+                    node_id,
+                    fg.upstream_emission_intensity,
+                    fg.upstream_carbon_cost_paid,
                 )
 
     def update_bill_of_materials(self, furnace_groups: list[FurnaceGroup]):
@@ -868,9 +795,9 @@ class TM_PAM_connector:
                     },
                     "energy": {
                         commodity_name: {
-                            "demand": float,       # Total energy demand
+                            "demand": float,       # Carrier quantity (t or kWh, post-conversion units)
                             "total_cost": float,   # Total energy cost (USD)
-                            "unit_cost": float     # Energy cost per unit (USD/unit)
+                            "unit_cost": float     # Energy cost per tonne of product (USD/t)
                         }
                     }
                 }
@@ -907,25 +834,17 @@ class TM_PAM_connector:
             _ = {"materials": [], "energy": []}
             product_volume = 0.0
             if self.G is not None:
-                in_edges = list(self.G.in_edges(fg.furnace_group_id))
+                # Iterate edge-wise: keyless in_edges repeats the (u, v) pair once per parallel
+                # edge and get_edge_data(u, v) returns ALL parallel edges, double-booking every
+                # commodity arriving from a multi-commodity source (e.g. a DRI plant shipping
+                # dri_mid and hbi_mid to the same BOF).
+                in_edges = list(self.G.in_edges(fg.furnace_group_id, data=True))
                 logger.debug(f"[BOM] FG {fg.furnace_group_id}: Found {len(in_edges)} incoming edges")
-                for edges in in_edges:
-                    edge_data = self.G.get_edge_data(*edges)
-                    for commodity, attr_dict in edge_data.items():
-                        # costs = self.G.nodes[edges[0]]["unit_cost"]
-                        # unit_costs = costs[commodity] if isinstance(costs, dict) and commodity in costs else costs
-                        processing_energy_cost = attr_dict.get("processing_energy_cost", 0.0)
-                        energy_breakdown = attr_dict.get("processing_energy_breakdown") or {}
-
-                        if energy_breakdown:
-                            for carrier, carrier_unit_cost in energy_breakdown.items():
-                                _["energy"].append(
-                                    {carrier: {"demand": attr_dict["volume"], "unit_cost": carrier_unit_cost}}
-                                )
-                        elif processing_energy_cost:
-                            _["energy"].append(
-                                {commodity: {"demand": attr_dict["volume"], "unit_cost": processing_energy_cost}}
-                            )
+                for _source, _target, attr_dict in in_edges:
+                    # The __init__ snapshot guarantees a per-carrier breakdown wherever energy cost exists.
+                    energy_breakdown = attr_dict.get("processing_energy_breakdown") or {}
+                    for carrier, carrier_unit_cost in energy_breakdown.items():
+                        _["energy"].append({carrier: {"demand": attr_dict["volume"], "unit_cost": carrier_unit_cost}})
             else:
                 logger.debug(f"[BOM] FG {fg.furnace_group_id}: Graph is None, no edges to process")
 
@@ -1020,8 +939,44 @@ class TM_PAM_connector:
 
             logger.debug(f"[BOM] FG {fg.furnace_group_id}: Final BOM materials = {list(collect['materials'].keys())}")
 
+            # Two-leg check on freshly booked energy: the ledger total (built from edge costs
+            # x volumes) must equal the FG's own per-product energy vopex x product tonnes.
+            # Divergence means a unit or booking regression somewhere in the edge pipeline.
+            if collect["energy"] and collect["materials"]:
+                vopex_by_charge = {
+                    str(charge).lower(): float(value)
+                    for charge, value in (getattr(fg, "energy_vopex_by_input", {}) or {}).items()
+                    if isinstance(charge, str)
+                }
+                req_by_charge = _required_quantity_by_charge(fg)
+                expected_energy = sum(
+                    material["demand"] / req * vopex_by_charge[charge]
+                    for charge, material in collect["materials"].items()
+                    if charge in vopex_by_charge and (req := req_by_charge.get(charge))
+                )
+                booked_energy = sum(entry["total_cost"] for entry in collect["energy"].values())
+                if not math.isclose(booked_energy, expected_energy, rel_tol=0.0, abs_tol=0.01):
+                    logger.error(
+                        "Energy booking mismatch for furnace group %s: booked %.2f USD vs %.2f USD "
+                        "expected from per-product energy vopex x product tonnes",
+                        fg.furnace_group_id,
+                        booked_energy,
+                        expected_energy,
+                    )
+
+                # Restate energy demand as carrier quantities (t / kWh, matching the price
+                # units) instead of the edge's metallic input tonnage.
+                intensity_by_charge = _energy_intensity_by_charge(fg)
+                for carrier, entry in collect["energy"].items():
+                    entry["demand"] = sum(
+                        material["demand"] / req * intensity_by_charge.get(charge, {}).get(carrier, 0.0)
+                        for charge, material in collect["materials"].items()
+                        if (req := req_by_charge.get(charge))
+                    )
+
             util_rate = getattr(fg, "utilization_rate", None)
             if util_rate is not None and util_rate <= 0:
+                _ensure_material_shares(collect["materials"])
                 fg.bill_of_materials = collect
             else:
                 # make sure BOM exists when we have allocations, otherwise use existing BOM
@@ -1048,28 +1003,6 @@ class TM_PAM_connector:
                     # Fall through to initialize or keep the merged_bom structure
 
                 merged_bom: dict[str, dict[str, dict[str, float]]] = existing_bom or {"materials": {}, "energy": {}}
-
-                def _ensure_material_shares(materials: dict[str, dict[str, float]]) -> None:
-                    if not materials:
-                        return
-                    product_volume = None
-                    for values in materials.values():
-                        pv = values.get("product_volume")
-                        if isinstance(pv, (int, float)) and pv > 0:
-                            product_volume = float(pv)
-                            break
-                    if product_volume is None or product_volume <= 0:
-                        total_output = sum(float(v.get("product_volume") or 0.0) for v in materials.values())
-                        if total_output > 0:
-                            product_volume = total_output
-                        else:
-                            demand_sum = sum(float(v.get("demand") or 0.0) for v in materials.values())
-                            product_volume = demand_sum if demand_sum > 0 else None
-                    if not product_volume or product_volume <= 0:
-                        return
-                    for commodity, values in materials.items():
-                        demand = float(values.get("demand") or 0.0)
-                        values["demand_share_pct"] = demand / product_volume
 
                 if collect["materials"]:
                     merged_bom["materials"] = collect["materials"]
@@ -1135,35 +1068,42 @@ class TM_PAM_connector:
         mass_balance_tolerance: float = 0.01,
         min_share_tolerance: float = 0.01,
     ) -> list[dict]:
-        """Validate BOM balance and minimum-share constraints for all active furnace groups.
+        """Validate BOM balance and share constraints for all active furnace groups.
 
-        Two checks are run for every FG with production > 0:
+        Checks run for every FG with production > 0:
 
         1. **Mass balance**: the total metallic-charge input (hot_metal, pig_iron, scrap,
-           DRI/HBI, etc.) should be within `mass_balance_tolerance` of the production
-           volume.  A steel furnace using 1 t of metallic charge to produce 1 t of steel
-           should have a ratio close to 1.  Ratios outside [1 - tol, 1 + tol] indicate a
-           disaggregation error (e.g. material stranded at wrong FG).
+           DRI/HBI, etc.) divided by production must lie in
+           [1 - mass_balance_tolerance, 1.2 + mass_balance_tolerance]; yield losses make
+           slightly more input than output normal. Ratios outside indicate a
+           disaggregation error (e.g. material stranded at wrong FG). An FG whose
+           feedstocks require metallic charge but whose BOM holds none is flagged too.
 
-        2. **Min-share constraints**: for each feedstock whose
-           ``minimum_share_in_product > 0``, the material's actual share of the total
+        2. **Per-feedstock minimum shares**: for each feedstock whose
+           ``minimum_share_in_product > 0``, the material's share of the total
            metallic-charge input must be ≥ ``minimum_share_in_product - min_share_tolerance``.
-           Aggregated constraints (e.g. BOF hot_metal ≥ 70%) are also checked; both the
-           hot and cold form of a commodity are counted (pig_iron ≡ hot_metal).
+           The hot and cold form of a commodity are counted together (pig_iron ≡ hot_metal).
+
+        3. **Aggregated constraints**: for each ``AggregatedMetallicChargeConstraint`` of the
+           FG's technology, the share of materials whose name starts with the pattern is
+           checked against its minimum and its maximum independently (e.g. BOF DRI ≤ 15%,
+           a max-only constraint). Hot and cold forms are not combined: each has its own
+           constraint (BOF DRI ≤ 15% and HBI ≤ 15%).
 
         Args:
             furnace_groups: All furnace groups to check.
             aggregated_constraints: Optional list of ``AggregatedMetallicChargeConstraint``
                 objects (same ones passed to the LP / disaggregation).
-            mass_balance_tolerance: Relative tolerance for metallic input/output ratio.
-                Default 10 % (0.10).
-            min_share_tolerance: Absolute slack allowed on minimum-share constraints.
-                Default 2 pp (0.02).
+            mass_balance_tolerance: Slack on the metallic input/output ratio bounds.
+                Default 0.01.
+            min_share_tolerance: Absolute slack allowed on minimum and maximum shares.
+                Default 1 pp (0.01).
 
         Returns:
             List of issue dicts.  Each dict contains at least:
-            ``fg_id``, ``technology``, ``check`` (``"empty_bom"``, ``"mass_balance"``,
-            or ``"min_share"``), and ``message``.  All violations are also logged as
+            ``fg_id``, ``technology``, ``check`` (``"empty_bom"``, ``"zero_metallic"``,
+            ``"mass_balance"``, ``"min_share"``, ``"aggregated_min_share"`` or
+            ``"aggregated_max_share"``), and ``message``.  All violations are also logged as
             WARNING.
         """
         logger = logging.getLogger(f"{__name__}.validate_bom_consistency")
@@ -1310,28 +1250,30 @@ class TM_PAM_connector:
                     issues.append(issue)
                     logger.warning("[BOM-CHECK] min_share: %s", issue["message"])
 
-            # --- Check 3: aggregated constraints (e.g. BOF hot_metal ≥ 70%) ---
+            # --- Check 3: aggregated constraints (e.g. BOF DRI ≤ 15%) ---
             if aggregated_constraints:
                 fg_tech = fg.technology.name.lower()
                 for c in aggregated_constraints:
-                    min_share = getattr(c, "minimum_share", None)
-                    if not min_share or min_share <= 0:
-                        continue
                     if str(getattr(c, "technology_name", "")).lower() != fg_tech:
                         continue
                     pattern = str(getattr(c, "feedstock_pattern", "")).lower()
                     if not pattern:
                         continue
 
-                    # Sum demand for all materials whose name (or equivalent) starts with pattern
+                    # Sum demand for all materials whose name starts with pattern.
+                    # Do NOT include hot/cold equivalents: constraints are defined separately for each
+                    # (e.g. BOF has both "DRI" ≤ 15% and "HBI" ≤ 15%, not combined).
                     matching_demand = sum(
                         float(info.get("demand", 0.0))
                         for comm, info in materials.items()
-                        if any(n.startswith(pattern) for n in _equiv_names(comm.lower()))
+                        if comm.lower().startswith(pattern)
                     )
                     actual_share = matching_demand / total_metallic_in if total_metallic_in > 0 else 0.0
 
-                    if actual_share < min_share - min_share_tolerance:
+                    # Minimum and maximum are independent checks: a max-only constraint
+                    # (minimum_share 0) is still checked against its cap
+                    min_share = getattr(c, "minimum_share", None)
+                    if min_share and min_share > 0 and actual_share < min_share - min_share_tolerance:
                         issue = {
                             "fg_id": fg.furnace_group_id,
                             "technology": fg.technology.name,
@@ -1348,6 +1290,25 @@ class TM_PAM_connector:
                         }
                         issues.append(issue)
                         logger.warning("[BOM-CHECK] aggregated_min_share: %s", issue["message"])
+
+                    max_share = getattr(c, "maximum_share", None)
+                    if max_share and max_share > 0 and actual_share > max_share + min_share_tolerance:
+                        issue = {
+                            "fg_id": fg.furnace_group_id,
+                            "technology": fg.technology.name,
+                            "check": "aggregated_max_share",
+                            "pattern": pattern,
+                            "actual_share": actual_share,
+                            "required_share": max_share,
+                            "message": (
+                                f"FG {fg.furnace_group_id} ({fg.technology.name}): "
+                                f"aggregated constraint '{pattern}*' share={actual_share:.1%} "
+                                f"> maximum={max_share:.1%} "
+                                f"(matching={matching_demand:.0f}t / metallic_total={total_metallic_in:.0f}t)"
+                            ),
+                        }
+                        issues.append(issue)
+                        logger.warning("[BOM-CHECK] aggregated_max_share: %s", issue["message"])
 
         if issues:
             logger.warning(
@@ -1379,6 +1340,9 @@ class TM_PAM_connector:
         4. Keeping the constrained commodity's BOM demand unchanged; scaling all other
            metallic BOM entries down so ``T_new`` is satisfied.
         5. Scaling non-metallic BOM entries with production.
+        6. Refreshing ``demand_share_pct`` and rebuilding the BOM energy entries from the
+           corrected material demands (``demand / req x intensity`` and ``x vopex``), since
+           the metallic mix changes non-uniformly.
 
         For each FG the most-binding violation (smallest ``actual_share / required_share``)
         is used.
@@ -1517,34 +1481,60 @@ class TM_PAM_connector:
                 for _, dest, edge_data in list(self.G.out_edges(fg_id, data=True)):
                     old_vol = edge_data.get("volume", 0.0)
                     edge_data["volume"] = old_vol * scale_production
-                    old_alloc = edge_data.get("allocations", 0.0)
-                    if old_alloc:
-                        edge_data["allocations"] = old_alloc * scale_production
 
             # Update BOM demands and costs
             for comm, info in materials.items():
                 comm_lower = comm.lower()
                 if comm_lower in constrained_equiv:
                     # Constrained commodity: demand fixed, but unit_cost rises (less output)
-                    pass
+                    scale = 1.0
                 elif comm_lower in METALLIC_COMMODITIES:
                     # Other metallics: reduce to maintain valid share
-                    old_demand = float(info.get("demand", 0.0))
-                    info["demand"] = old_demand * scale_other
-                    if "total_cost" in info:
-                        info["total_cost"] = float(info["total_cost"]) * scale_other
+                    scale = scale_other
                 else:
                     # Non-metallic inputs (iron ore, flux, gases): scale with production
-                    old_demand = float(info.get("demand", 0.0))
-                    info["demand"] = old_demand * scale_production
-                    if "total_cost" in info:
-                        info["total_cost"] = float(info["total_cost"]) * scale_production
+                    scale = scale_production
 
-                # Recompute unit_cost against new production
-                if new_production > 0 and "total_cost" in info:
-                    info["unit_cost"] = float(info["total_cost"]) / new_production
+                info["demand"] = float(info.get("demand", 0.0)) * scale
+                for total_key, unit_key in (
+                    ("total_cost", "unit_cost"),
+                    ("total_material_cost", "unit_material_cost"),
+                ):
+                    if total_key in info:
+                        info[total_key] = float(info[total_key]) * scale
+                        if new_production > 0:
+                            info[unit_key] = info[total_key] / new_production
 
                 info["product_volume"] = new_production
+
+            # The metallic mix changed non-uniformly, so the share weights and the
+            # per-pathway energy legs must be recomputed from the corrected demands —
+            # a single scale factor would misstate both.
+            _ensure_material_shares(materials)
+
+            energy = bom.get("energy", {})
+            if energy:
+                req_by_charge = _required_quantity_by_charge(fg)
+                intensity_by_charge = _energy_intensity_by_charge(fg)
+                vopex_by_charge = {
+                    str(charge).lower(): {normalize_name(c): float(v) for c, v in (carriers or {}).items()}
+                    for charge, carriers in (getattr(fg, "energy_vopex_breakdown_by_input", {}) or {}).items()
+                    if isinstance(charge, str)
+                }
+                for carrier, entry in energy.items():
+                    carrier_demand = 0.0
+                    carrier_cost = 0.0
+                    for charge, info in materials.items():
+                        req = req_by_charge.get(charge.lower())
+                        if not req:
+                            continue
+                        product_tonnes = float(info.get("demand", 0.0)) / req
+                        carrier_demand += product_tonnes * intensity_by_charge.get(charge.lower(), {}).get(carrier, 0.0)
+                        carrier_cost += product_tonnes * vopex_by_charge.get(charge.lower(), {}).get(carrier, 0.0)
+                    entry["demand"] = carrier_demand
+                    entry["total_cost"] = carrier_cost
+                    entry["unit_cost"] = carrier_cost / new_production if new_production > 0 else 0.0
+                    entry["product_volume"] = new_production
 
             corrected += 1
 

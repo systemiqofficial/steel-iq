@@ -704,6 +704,8 @@ class TestBuildTRQReportRows:
             trq_gateway_nodes=[gw_node],
             process_centers=[plant, supplier, dc, gw_pc],
             lp_model=inner,
+            # The report reads the real tariff/transport costs from gateway_arc_costs, not allocation_costs
+            gateway_arc_costs=dict(inner.allocation_costs),
         )
 
         rows = build_trq_report_rows(lp_model)
