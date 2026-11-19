@@ -1,7 +1,7 @@
 from .models import Environment, PlantGroup, Plant
 
 # Global variables moved to Environment/Config
-from steelo.domain.constants import Commodities  # Keep enum as constant
+from steelo.domain.constants import Commodities, GREEN_GRADE_EMISSIONS_BOUNDARY  # Keep enum as constant
 import pickle
 from collections import defaultdict
 from typing import Any, cast
@@ -633,6 +633,7 @@ class DataCollector:
         pg_by_plant_id: dict[str, PlantGroup] = {plant.plant_id: pg for pg in world_plant_groups for plant in pg.plants}
 
         plants = {}
+        green_diag_rows: list[dict[str, Any]] = []
         for p in world_plant_list:
             plant_dict = []
 
@@ -814,6 +815,35 @@ class DataCollector:
                     }
                 plant_dict.append(record)
 
+                # [GREEN DIAG] per furnace group breakdown of the green steel grading inputs
+                try:
+                    own_intensity = fg.calculate_emissions_intensity()
+                    upstream_iron = getattr(fg, "upstream_iron_emissions", 0.0)
+                    green_diag_rows.append(
+                        {
+                            "year": year,
+                            "furnace_group_id": fg.furnace_group_id,
+                            "plant_id": p.plant_id,
+                            "iso3": p.location.iso3,
+                            "technology": fg.technology.name,
+                            "reductant": fg.chosen_reductant,
+                            "product": fg.technology.product,
+                            "status": fg.status,
+                            "allocated_volumes": fg.allocated_volumes,
+                            "production": fg.production,
+                            "scrap_share_pct": fg.calculate_scrap_share(),
+                            "own_intensity": own_intensity,
+                            "upstream_iron_emissions": upstream_iron,
+                            "total_intensity": own_intensity + upstream_iron,
+                            "has_emissions_dict": bool(fg.emissions),
+                            "has_boundary_key": GREEN_GRADE_EMISSIONS_BOUNDARY in (fg.emissions or {}),
+                            "grade": fg.get_green_steel_grade(self.env),
+                            "green_steel_eligible": green_steel_eligible,
+                        }
+                    )
+                except Exception as exc:  # diagnostics must never break a run
+                    collect_logger.warning("[GREEN DIAG] %s failed: %s", fg.furnace_group_id, exc)
+
             pg = pg_by_plant_id.get(p.plant_id)
             if pg is None:
                 collect_logger.warning(
@@ -839,6 +869,14 @@ class DataCollector:
         # Ensure the TM directory exists
         tm_dir = self.output_dir / "TM"
         tm_dir.mkdir(parents=True, exist_ok=True)
+
+        if green_diag_rows:
+            import csv
+
+            with open(self.output_dir / f"green_steel_diagnostics_{year}.csv", "w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=list(green_diag_rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(green_diag_rows)
 
         with open(tm_dir / f"datacollection_post_allocation_{year}.pkl", "wb") as f:
             pickle.dump(plants, f)

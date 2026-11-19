@@ -263,14 +263,14 @@ class TestFurnaceGroupGreenSteel:
         return furnace_group
 
     def test_calculate_emissions_intensity_with_production(self):
-        """Intensity reads only the chosen convention/scope, not the sum across conventions."""
+        """Intensity reads only the chosen convention and its graded scopes, not the sum across conventions."""
         fg = self.create_test_furnace_group(
             allocated_volumes=1000,
             emissions={
                 # Only rs-inspired/direct_ghg should be counted.
                 "rs-inspired": {
                     "direct_ghg": 500,  # 500 tCO2eq  -> counted
-                    "indirect_ghg": 300,  # ignored (scope not in GREEN_GRADE_EMISSIONS_SCOPES)
+                    "indirect_ghg": 300,  # 300 tCO2eq  -> counted (in GREEN_GRADE_EMISSIONS_SCOPES)
                     "direct_with_biomass_ghg": 480,  # ignored
                 },
                 # Alternative conventions describe the SAME physical emissions -> must be ignored.
@@ -279,9 +279,9 @@ class TestFurnaceGroupGreenSteel:
             },
         )
 
-        # Counted = rs-inspired direct_ghg = 500 tCO2eq, production = 1000 t
-        # Intensity = 500/1000 = 0.5 tCO2eq/t
-        assert fg.calculate_emissions_intensity() == 0.5
+        # Counted = rs-inspired direct 500 + indirect 300 = 800 tCO2eq, production = 1000 t
+        # Intensity = 800/1000 = 0.8 tCO2eq/t
+        assert fg.calculate_emissions_intensity() == pytest.approx(0.8)
 
     def test_calculate_emissions_intensity_no_production(self):
         """Test emissions intensity returns 0 when no production."""
@@ -302,6 +302,43 @@ class TestFurnaceGroupGreenSteel:
         """Test scrap share calculation with 30% scrap."""
         fg = self.create_test_furnace_group(metallic_charge="iron_ore", scrap_ratio=0.3)
         assert fg.calculate_scrap_share() == pytest.approx(30.0)
+
+    def test_calculate_scrap_share_uses_bill_of_materials(self):
+        """The actual BOM wins over the technology's static feedstock template.
+
+        The template lists every possible EAF charge (here 30% scrap), but this furnace group
+        actually charges only scrap, so its real scrap share is 100%.
+        """
+        fg = self.create_test_furnace_group(metallic_charge="iron_ore", scrap_ratio=0.3)
+        assert fg.calculate_scrap_share() == pytest.approx(30.0)  # template fallback, no BOM yet
+
+        fg.bill_of_materials = {"materials": {"scrap": {"demand": 1050.0}}, "energy": {}}
+        assert fg.calculate_scrap_share() == pytest.approx(100.0)
+
+    def test_calculate_scrap_share_mixed_bill_of_materials(self):
+        """Scrap share is scrap demand over total metallic charge demand in the BOM."""
+        fg = self.create_test_furnace_group()
+        fg.bill_of_materials = {
+            "materials": {
+                "scrap": {"demand": 200.0},
+                "hot_metal": {"demand": 600.0},
+                "dri_high": {"demand": 200.0},
+            },
+            "energy": {},
+        }
+        assert fg.calculate_scrap_share() == pytest.approx(20.0)
+
+    def test_scrap_only_eaf_with_low_emissions_is_not_level_4(self, tech_switches_csv, tmp_path):
+        """A scrap-only EAF at 0.15 tCO2e/t has a 100% scrap share, so the Level 4 limit is 0.05."""
+        fg = self.create_test_furnace_group(metallic_charge="iron_ore", scrap_ratio=0.3)
+        fg.bill_of_materials = {"materials": {"scrap": {"demand": 1050.0}}, "energy": {}}
+        env = Environment(config=create_test_config(tmp_path), tech_switches_csv=tech_switches_csv)
+        env.initiate_green_steel_grades(
+            {4: GreenSteelGrade(level=4, name="Level 4", b=0.4, m=0.35)},
+        )
+        # Default emissions: (100 direct + 50 indirect) / 1000 t, as both scopes are graded
+        assert fg.calculate_emissions_intensity() == pytest.approx(0.15)
+        assert fg.get_green_steel_grade(env) is None
 
     def test_get_green_steel_grade_level1(self, tech_switches_csv, tmp_path):
         """Test getting green steel grade Level 1."""

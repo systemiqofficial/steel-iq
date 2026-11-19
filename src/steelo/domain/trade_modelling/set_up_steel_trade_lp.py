@@ -80,6 +80,7 @@ def calculate_meta_furnace_group_green_steel_eligibility(
     """
     total_production = 0.0
     weighted_grade_sum = 0.0
+    ungraded_production = 0.0  # [GREEN DIAG] production of FGs that qualify for no grade (dropped below)
 
     for fg in underlying_furnace_groups:
         if fg.allocated_volumes and fg.allocated_volumes > 0:
@@ -87,12 +88,25 @@ def calculate_meta_furnace_group_green_steel_eligibility(
             if grade is not None:
                 weighted_grade_sum += grade * fg.allocated_volumes
                 total_production += fg.allocated_volumes
+            else:
+                ungraded_production += fg.allocated_volumes
 
     if total_production == 0:
         return False
 
     average_grade = weighted_grade_sum / total_production
-    return average_grade >= GREEN_STEEL_ELIGIBILITY_MINIMUM_LEVEL
+    eligible = average_grade >= GREEN_STEEL_ELIGIBILITY_MINIMUM_LEVEL
+    if eligible:
+        # [GREEN DIAG] a cluster is flagged eligible; report how much of it was excluded from the average
+        logging.getLogger(__name__).info(
+            "[GREEN DIAG] cluster eligible: n_fg=%d graded_prod=%.1f ungraded_prod=%.1f avg_grade=%.2f fg_ids=%s",
+            len(underlying_furnace_groups),
+            total_production,
+            ungraded_production,
+            average_grade,
+            [fg.furnace_group_id for fg in underlying_furnace_groups][:5],
+        )
+    return eligible
 
 
 def _ensure_secondary_feedstock_supplier(

@@ -1447,12 +1447,27 @@ class FurnaceGroup:
         """
         Calculate the percentage of scrap in the metallic inputs for this furnace group.
 
-        Examines the effective primary feedstocks and calculates the share of scrap
-        based on the metallic_charge field and required quantities.
+        Uses the furnace group's actual bill of materials (material demands, in tonnes) when it
+        has one: the scrap share is scrap demand divided by total metallic charge demand. A
+        scrap-only EAF is therefore 100% scrap. Only when there is no bill of materials does it
+        fall back to the technology's static feedstock template (``effective_primary_feedstocks``),
+        which lists every possible charge and so understates the scrap share of furnaces that
+        actually run on scrap alone.
 
         Returns:
             float: Scrap share as a percentage (0-100)
         """
+        materials = (self.bill_of_materials or {}).get("materials") or {}
+        bom_demands = {
+            str(name): float(entry["demand"])
+            for name, entry in materials.items()
+            if isinstance(entry, dict) and isinstance(entry.get("demand"), (int, float)) and entry["demand"] > 0
+        }
+        total_bom_demand = sum(bom_demands.values())
+        if total_bom_demand > 0:
+            scrap_bom_demand = sum(demand for name, demand in bom_demands.items() if "scrap" in name.lower())
+            return scrap_bom_demand / total_bom_demand * 100
+
         feedstocks = self.effective_primary_feedstocks
 
         if not feedstocks:
