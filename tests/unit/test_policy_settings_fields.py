@@ -39,6 +39,15 @@ class TestPolicySettingsFields(TestCase):
         # Check default value
         self.assertEqual(field.initial, True)
 
+    def test_include_historic_trade_flows_field_defaults_to_on(self):
+        """Test that include_historic_trade_flows exists, is a BooleanField and is ticked by default."""
+        form = ModelRunCreateForm()
+
+        field = form.fields["include_historic_trade_flows"]
+        self.assertEqual(field.__class__.__name__, "BooleanField")
+        self.assertEqual(field.initial, True)
+        self.assertIn("include_historic_trade_flows", form.Meta.fields)
+
     @pytest.mark.django_db
     def test_policy_fields_in_form_submission(self):
         """Test that policy fields are included in form submission."""

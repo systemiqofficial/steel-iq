@@ -94,6 +94,38 @@ class TestAllocationModelBusinessLogic:
         call_kwargs = mock_setup.call_args.kwargs
         assert "active_trade_tariffs" not in call_kwargs
 
+    @pytest.mark.parametrize("include_tariffs", [True, False])
+    @pytest.mark.parametrize("include_historic_trade_flows", [True, False])
+    def test_historic_trade_flows_follow_their_flag(self, tmp_path, include_tariffs, include_historic_trade_flows):
+        """The historic trade flows reach the LP only when include_historic_trade_flows is True, tariffs or not."""
+        mock_bus = MagicMock()
+        mock_bus.env.year = Year(2025)
+        mock_bus.env.legal_process_connectors = []
+        mock_bus.env.config = MagicMock()
+        mock_bus.env.config.include_tariffs = include_tariffs
+        mock_bus.env.config.include_historic_trade_flows = include_historic_trade_flows
+        mock_bus.env.historic_trade_flows = [MagicMock(name="historic_flow")]
+        mock_bus.env.get_active_trade_tariffs.return_value = []
+        mock_bus.env.aggregated_metallic_charge_constraints = []
+        mock_bus.env.transport_kpis = []
+        mock_bus.env.output_dir = tmp_path
+        mock_bus.uow.repository = MagicMock()
+
+        with patch("steelo.economic_models.plant_agent.set_up_steel_trade_lp") as mock_setup:
+            mock_lp = MagicMock()
+            mock_lp.allocations = None
+            mock_setup.return_value = mock_lp
+            with patch(
+                "steelo.economic_models.plant_agent.solve_steel_trade_lp_and_return_commodity_allocations",
+                return_value={},
+            ):
+                with patch("steelo.economic_models.plant_agent.export_commodity_allocations_to_csv"):
+                    with patch("steelo.economic_models.plant_agent.plot_process_graph"):
+                        AllocationModel.run(mock_bus)
+
+        expected = mock_bus.env.historic_trade_flows if include_historic_trade_flows else None
+        assert mock_setup.call_args.kwargs["historic_trade_flows"] is expected
+
     def test_transport_emissions_processing(self):
         """Test that transport emissions are correctly updated when available."""
         # Setup

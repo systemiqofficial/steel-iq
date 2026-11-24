@@ -109,6 +109,7 @@ function resetPolicySettings() {
     // Reset policy settings
     document.getElementById('id_use_iron_ore_premiums').checked = true;
     document.getElementById('id_include_tariffs').checked = true;
+    document.getElementById('id_include_historic_trade_flows').checked = true;
     document.getElementById('id_enable_furnace_group_clustering').checked = true;
     document.getElementById('id_geographical_clustering_scope').value = 'plant';
     const gridScenario = document.getElementById('id_chosen_grid_emissions_scenario');
@@ -1196,6 +1197,23 @@ document.body.addEventListener('htmx:load', function (evt) {
                                         {% if form.include_tariffs.errors %}
                                         <div class="invalid-feedback d-block">
                                             {{ form.include_tariffs.errors }}
+                                        </div>
+                                        {% endif %}
+                                    </div>
+                                </div>
+
+                                <div class="mb-3 row">
+                                    <div class="col-sm-3 col-form-label"><label for="{{ form.include_historic_trade_flows.id_for_label }}">{{ form.include_historic_trade_flows.label }}:</label>{% include "steeloweb/partials/_field_explanation.html" with field=form.include_historic_trade_flows %}</div>
+                                    <div class="col-sm-9">
+                                        <div class="form-check">
+                                            {{ form.include_historic_trade_flows }}
+                                            <label class="form-check-label" for="{{ form.include_historic_trade_flows.id_for_label }}">
+                                                {{ form.include_historic_trade_flows.help_text }}
+                                            </label>
+                                        </div>
+                                        {% if form.include_historic_trade_flows.errors %}
+                                        <div class="invalid-feedback d-block">
+                                            {{ form.include_historic_trade_flows.errors }}
                                         </div>
                                         {% endif %}
                                     </div>

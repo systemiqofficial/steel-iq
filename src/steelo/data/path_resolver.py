@@ -177,6 +177,10 @@ class DataPathResolver:
         return self.get_fixtures_path("cost_of_x.json")
 
     @property
+    def historic_trade_flows_json_path(self) -> Path:
+        return self.get_fixtures_path("historic_trade_flows.json")
+
+    @property
     def capacity_pool_provinces_json_path(self) -> Path:
         return self.get_fixtures_path("capacity_pool_provinces.json")
 

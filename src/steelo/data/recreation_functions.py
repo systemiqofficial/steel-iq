@@ -28,6 +28,7 @@ from ..adapters.dataprocessing.excel_reader import (
     read_mines_as_suppliers,
     read_dynamic_business_cases,
     read_tariffs,
+    read_historic_trade_flows,
     read_carbon_costs,
     read_regional_input_prices_from_master_excel,
     read_regional_emissivities,
@@ -55,6 +56,7 @@ from ..adapters.repositories.json_repository import (
     SupplierJsonRepository,
     PlantGroupJsonRepository,
     TariffJsonRepository,
+    HistoricTradeFlowsJsonRepository,
     CarbonCostsJsonRepository,
     PrimaryFeedstockJsonRepository,
     InputCostsJsonRepository,
@@ -441,6 +443,41 @@ def recreate_tarrifs_data(
 
     console.print(f"[green]Sample tariffs data written to[/green]: {json_path}")
     return write_repository
+
+
+def recreate_historic_trade_flows_data(
+    json_path: Path,
+    excel_path: Path,
+    sheet_name: str = "Historic Trade Flows",
+    country_mapping_sheet_name: str = "Country mapping",
+) -> HistoricTradeFlowsJsonRepository | None:
+    """Recreate the historic trade flows fixture from the master Excel file.
+
+    Args:
+        json_path: Path to the JSON fixture to write.
+        excel_path: Path to the master Excel file.
+        sheet_name: Name of the sheet (default: "Historic Trade Flows").
+        country_mapping_sheet_name: Name of the country mapping sheet, used to check ISO3 codes.
+
+    Returns:
+        The repository pointing at the written fixture, or None when the
+        optional sheet is absent. No fixture is written then.
+
+    Raises:
+        ValueError: When the sheet is present but malformed (see ``read_historic_trade_flows``).
+    """
+    if sheet_name not in pd.ExcelFile(excel_path).sheet_names:
+        console.print(f"[yellow]Sheet '{sheet_name}' absent - not writing {json_path.name}[/yellow]")
+        return None
+
+    console.print(f"[blue]Reading historic trade flows from Excel[/blue]: {excel_path}")
+    country_mappings = read_country_mappings(excel_path=Path(excel_path), sheet_name=country_mapping_sheet_name)
+    flows = read_historic_trade_flows(excel_path, country_mappings=country_mappings, sheet_name=sheet_name)
+
+    repo = HistoricTradeFlowsJsonRepository(json_path)
+    repo.add_list(flows)
+    console.print(f"[green]Writing historic trade flows to[/green]: {json_path}")
+    return repo
 
 
 def recreate_subsidy_data(

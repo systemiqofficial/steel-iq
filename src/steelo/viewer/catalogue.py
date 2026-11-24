@@ -91,6 +91,7 @@ SETTING_FORMATS = {
     ),
     "carbon_border_export_rebates": SettingFormat("Border export rebates", full="Carbon border export rebates"),
     "include_tariffs": SettingFormat("Tariffs"),
+    "include_historic_trade_flows": SettingFormat("Historic trade flows"),
     "capacity_policy.enabled": SettingFormat("Capacity policy"),
     "capacity_policy.replacement_ratio": SettingFormat(
         "Replacement ratio, old to new", full="Capacity policy replacement ratio", template="{} : 1"
@@ -226,7 +227,7 @@ SETTINGS_LAYOUT: list[dict[str, Any]] = [
                 "title": "Carbon cost",
                 "rows": ["chosen_emissions_boundary_for_carbon_costs", "carbon_border_export_rebates"],
             },
-            {"title": "Trade policy", "rows": ["include_tariffs"]},
+            {"title": "Trade policy", "rows": ["include_tariffs", "include_historic_trade_flows"]},
             {
                 "title": "Capacity policy",
                 "switch": "capacity_policy.enabled",

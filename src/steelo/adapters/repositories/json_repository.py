@@ -29,6 +29,7 @@ from ...domain import (
     PlantGroup,
     Supplier,
     TradeTariff,
+    HistoricTradeFlows,
     CarbonCostSeries,
     InputCosts,
     RegionEmissivity,
@@ -1312,6 +1313,76 @@ class TariffJsonRepository:
         # Dump each TariffInDb to JSON (indented), then wrap in a JSON array
         json_lines = [t.model_dump_json(indent=2) for t in tariffs_in_db]
         return "[\n" + ",\n".join(json_lines) + "\n]"
+
+
+class HistoricTradeFlowsInDb(BaseModel):
+    """Database model for a `Historic Trade Flows` row (HistoricTradeFlows)."""
+
+    from_iso3: str
+    to_iso3: str
+    commodity: str
+    reference_volume: float
+    penalty_by_year: dict[Year, float]
+
+    def to_domain(self) -> HistoricTradeFlows:
+        """Convert to domain model."""
+        return HistoricTradeFlows(
+            from_iso3=self.from_iso3,
+            to_iso3=self.to_iso3,
+            commodity=self.commodity,
+            reference_volume=self.reference_volume,
+            penalty_by_year=dict(self.penalty_by_year),
+        )
+
+    @classmethod
+    def from_domain(cls, obj: HistoricTradeFlows) -> "HistoricTradeFlowsInDb":
+        """Create from domain model."""
+        return cls(
+            from_iso3=obj.from_iso3,
+            to_iso3=obj.to_iso3,
+            commodity=obj.commodity,
+            reference_volume=obj.reference_volume,
+            penalty_by_year=dict(obj.penalty_by_year),
+        )
+
+
+class HistoricTradeFlowsListInDb(BaseModel):
+    root: list[HistoricTradeFlowsInDb]
+
+
+class HistoricTradeFlowsJsonRepository:
+    """Repository for the historic trade flows fixture.
+
+    Rows are stored in sheet order; the reader already rejects duplicate routes.
+    ``add_list`` replaces the content. A missing file, or no path at all, reads
+    as empty, since the master Excel sheet is optional.
+    """
+
+    def __init__(self, path: Optional[Path]) -> None:
+        self.path = path
+        self._rows: Optional[List[HistoricTradeFlows]] = None
+
+    def _fetch_all(self) -> List[HistoricTradeFlows]:
+        """Read the JSON file as domain rows; empty when there is no file."""
+        if self.path is None or not self.path.exists():
+            return []
+        wrapper = HistoricTradeFlowsListInDb.model_validate_json(self.path.read_text(encoding="utf-8"))
+        return [item.to_domain() for item in wrapper.root]
+
+    def list(self) -> List[HistoricTradeFlows]:
+        """Lazy-load and return all rows in sheet order."""
+        if self._rows is None:
+            self._rows = self._fetch_all()
+        return list(self._rows)
+
+    def add_list(self, rows: Iterable[HistoricTradeFlows]) -> None:
+        """Replace the file's content with these rows."""
+        if self.path is None:
+            raise ValueError("Cannot write historic trade flows: repository has no path")
+        wrapper = HistoricTradeFlowsListInDb(root=[HistoricTradeFlowsInDb.from_domain(row) for row in rows])
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(wrapper.model_dump_json(indent=2), encoding="utf-8")
+        self._rows = None
 
 
 class PrimaryFeedstockJsonRepository:
@@ -3285,6 +3356,7 @@ class JsonRepository:
     plant_groups: PlantGroupRepository
     suppliers: SupplierRepository
     trade_tariffs: TariffJsonRepository
+    historic_trade_flows: HistoricTradeFlowsJsonRepository
     subsidies: SubsidyJsonRepository
     input_costs: InputCostsJsonRepository
     primary_feedstocks: PrimaryFeedstockJsonRepository
@@ -3340,6 +3412,7 @@ class JsonRepository:
         capacity_pool_provinces_path: Optional[Path] = None,
         capacity_pool_technologies_path: Optional[Path] = None,
         capacity_pool_opening_credits_path: Optional[Path] = None,
+        historic_trade_flows_path: Optional[Path] = None,
         current_simulation_year: Optional[int] = None,
     ) -> None:
         self.plants = PlantJsonRepository(
@@ -3453,6 +3526,8 @@ class JsonRepository:
         self.capacity_pool_provinces = CapacityPoolProvinceJsonRepository(capacity_pool_provinces_path)
         self.capacity_pool_technologies = CapacityPoolTechnologyJsonRepository(capacity_pool_technologies_path)
         self.capacity_pool_opening_credits = CapacityPoolOpeningCreditJsonRepository(capacity_pool_opening_credits_path)
+        # Historic trade flows are optional too: a missing path/file reads as empty
+        self.historic_trade_flows = HistoricTradeFlowsJsonRepository(historic_trade_flows_path)
 
 
 @dataclass

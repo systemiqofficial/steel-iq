@@ -405,6 +405,7 @@ class AllocationModel:
         else:
             logger.debug(f"[CLUSTERING] Clustering disabled for year {bus.env.year}")
 
+        historic_trade_flows = bus.env.historic_trade_flows if bus.env.config.include_historic_trade_flows else None
         if bus.env.config.include_tariffs:
             active_tariffs = bus.env.get_active_trade_tariffs()
             assert bus.env.config is not None, "config must be set in the environment"
@@ -418,6 +419,7 @@ class AllocationModel:
                 aggregated_metallic_charge_constraints=bus.env.aggregated_metallic_charge_constraints,
                 transport_kpis=bus.env.transport_kpis,
                 furnace_groups_override=meta_furnace_groups,  # Pass clustered meta-FGs
+                historic_trade_flows=historic_trade_flows,
             )
         else:
             assert bus.env.config is not None, "config must be set in the environment"
@@ -430,6 +432,7 @@ class AllocationModel:
                 aggregated_metallic_charge_constraints=bus.env.aggregated_metallic_charge_constraints,
                 transport_kpis=bus.env.transport_kpis,
                 furnace_groups_override=meta_furnace_groups,  # Pass clustered meta-FGs
+                historic_trade_flows=historic_trade_flows,
             )
 
         # Warm-start from previous year's solution if available (OPT-2)

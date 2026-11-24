@@ -30,6 +30,7 @@ from .recreation_functions import (
     recreate_primary_feedstock_data,
     recreate_scenario_fixtures,
     recreate_tarrifs_data,
+    recreate_historic_trade_flows_data,
     recreate_tech_switches_data,
     recreate_hydrogen_efficiency_data,
     recreate_hydrogen_capex_opex_data,
@@ -453,6 +454,7 @@ class DataRecreator:
             "recreate_plant_groups_data": recreate_plant_groups_data,
             "recreate_scenario_fixtures": recreate_scenario_fixtures,
             "recreate_tariffs_data": recreate_tarrifs_data,
+            "recreate_historic_trade_flows_data": recreate_historic_trade_flows_data,
             "recreate_subsidy_data": recreate_subsidy_data,
             "recreate_carbon_costs_data": recreate_carbon_costs_data,
             "recreate_capex_data": recreate_capex_data,
@@ -616,6 +618,12 @@ class DataRecreator:
                     excel_path=master_excel_path,
                     country_mappings=country_mappings,
                     willingness_to_pay_sheet_name=spec.master_excel_sheet or "Willingness to pay",
+                )
+            elif spec.recreate_function == "recreate_historic_trade_flows_data":
+                func(
+                    json_path=output_path,
+                    excel_path=master_excel_path,
+                    sheet_name=spec.master_excel_sheet or "Historic Trade Flows",
                 )
             elif spec.recreate_function == "recreate_capacity_pool_provinces_data":
                 func(

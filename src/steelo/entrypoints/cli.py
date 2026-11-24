@@ -237,6 +237,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Rebate the carbon already paid on exports leaving a carbon border region (default: disabled)",
     )
     parser.add_argument(
+        "--historic-trade-flows",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Steer the trade LP towards the master's historic trade flows (default: the config value, on)",
+    )
+    parser.add_argument(
         "--optimization-solver",
         type=str,
         choices=["highs", "gurobi"],
@@ -466,6 +472,10 @@ def run_full_simulation() -> None:
             if args.cbam_rebate:
                 config.carbon_border_export_rebates = True
                 console.print("[green]Carbon border export rebates enabled[/green]")
+            if args.historic_trade_flows is not None:
+                config.include_historic_trade_flows = args.historic_trade_flows
+                state = "enabled" if args.historic_trade_flows else "disabled"
+                console.print(f"[green]Historic trade flows {state}[/green]")
             # Override trade LP solver backend from command line
             if args.optimization_solver != config_default("optimization_solver"):
                 config.optimization_solver = args.optimization_solver
@@ -575,6 +585,10 @@ def run_full_simulation() -> None:
                 if args.cbam_rebate:
                     config.carbon_border_export_rebates = True
                     console.print("[green]Carbon border export rebates enabled[/green]")
+                if args.historic_trade_flows is not None:
+                    config.include_historic_trade_flows = args.historic_trade_flows
+                    state = "enabled" if args.historic_trade_flows else "disabled"
+                    console.print(f"[green]Historic trade flows {state}[/green]")
                 # Override trade LP solver backend from command line
                 if args.optimization_solver != config_default("optimization_solver"):
                     config.optimization_solver = args.optimization_solver

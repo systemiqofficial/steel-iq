@@ -383,6 +383,7 @@ def bootstrap_simulation(
             capacity_pool_provinces_path=fixtures_dir / "capacity_pool_provinces.json",
             capacity_pool_technologies_path=fixtures_dir / "capacity_pool_technologies.json",
             capacity_pool_opening_credits_path=fixtures_dir / "capacity_pool_opening_credits.json",
+            historic_trade_flows_path=fixtures_dir / "historic_trade_flows.json",
             current_simulation_year=int(config.start_year),
         )
 
@@ -506,6 +507,8 @@ def bootstrap_simulation(
         env.initiate_grid_emissivity(emissivities=repository_json.region_emissivity.list())
         env.initiate_gas_coke_emissivity(emissivities=repository_json.region_emissivity.list())
         env.set_trade_tariffs(trade_tariffs=repository_json.trade_tariffs.list())
+        env.set_historic_trade_flows(historic_trade_flows=repository_json.historic_trade_flows.list())
+        logger.info(f"Loaded {len(env.historic_trade_flows)} historic trade flows")
         env.set_legal_process_connectors(legal_process_connectors=repository_json.legal_process_connectors.list())
         env.carbon_border_mechanisms = repository_json.carbon_border_mechanisms.list()
         _check_common_carbon_cost_series(env.carbon_border_mechanisms, env.carbon_costs)
