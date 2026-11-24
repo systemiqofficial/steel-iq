@@ -182,10 +182,13 @@ def validate_process_network_connectivity(
         matching_commodities = from_outputs.intersection(to_inputs)
 
         if matching_commodities:
-            # Valid connection - add edge to graph
-            for commodity in matching_commodities:
-                G.add_edge(from_tech, to_tech, commodity=commodity)
-            valid_connections.append({"from": from_tech, "to": to_tech, "commodities": list(matching_commodities)})
+            # Valid connection - add edge to graph. A DiGraph has one edge per pair, so keep every shared
+            # commodity on it (one add_edge per commodity would overwrite all but the last)
+            if G.has_edge(from_tech, to_tech):
+                G[from_tech][to_tech]["commodities"] |= matching_commodities
+            else:
+                G.add_edge(from_tech, to_tech, commodities=set(matching_commodities))
+            valid_connections.append({"from": from_tech, "to": to_tech, "commodities": sorted(matching_commodities)})
         else:
             # Invalid connector - technologies don't share commodities
             invalid_connectors.append(
@@ -224,9 +227,7 @@ def validate_process_network_connectivity(
             # Check what inputs can actually be supplied
             available_inputs = set()
             for predecessor in G.predecessors(tech_name):
-                edge_data = G.get_edge_data(predecessor, tech_name)
-                if edge_data and "commodity" in edge_data:
-                    available_inputs.add(edge_data["commodity"])
+                available_inputs |= G[predecessor][tech_name]["commodities"]
 
             missing = required_inputs - available_inputs
             if missing:
@@ -246,9 +247,7 @@ def validate_process_network_connectivity(
             # Check where outputs can go
             used_outputs = set()
             for successor in G.successors(tech_name):
-                edge_data = G.get_edge_data(tech_name, successor)
-                if edge_data and "commodity" in edge_data:
-                    used_outputs.add(edge_data["commodity"])
+                used_outputs |= G[tech_name][successor]["commodities"]
 
             unused = tech_outputs - used_outputs
             if unused:
