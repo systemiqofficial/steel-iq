@@ -1,6 +1,8 @@
 import logging
 from unittest.mock import Mock
 
+import pytest
+
 
 from steelo.domain.constants import PLACEHOLDER_SUPPLIER_ISO3, Volumes
 from steelo.domain.models import (
@@ -13,6 +15,30 @@ from steelo.domain.models import (
     TransportKPI,
 )
 
+# Country-to-country route distances in km, read from the source location as in the master data
+DISTANCES_KM = {
+    "AUS": {"DEU": 20_000.0},
+    "BRA": {"DEU": 10_000.0},
+    "SWE": {"DEU": 1_000.0},
+}
+
+
+def make_location(iso3: str) -> Location:
+    """Build a mocked location in one country, with its route distances from DISTANCES_KM.
+
+    Args:
+        iso3: Country of the location.
+
+    Returns:
+        A Location spec mock.
+    """
+    location = Mock(spec=Location)
+    location.iso3 = iso3
+    location.lat = 0.0
+    location.lon = 0.0
+    location.distance_to_other_iso3 = DISTANCES_KM.get(iso3, {})
+    return location
+
 
 def make_plant_and_furnace_group(iso3: str) -> tuple[Plant, FurnaceGroup]:
     """Build a mocked (Plant, FurnaceGroup) allocation node located in one country.
@@ -24,8 +50,7 @@ def make_plant_and_furnace_group(iso3: str) -> tuple[Plant, FurnaceGroup]:
         A (Plant, FurnaceGroup) tuple of spec mocks.
     """
     plant = Mock(spec=Plant)
-    plant.location = Mock(spec=Location)
-    plant.location.iso3 = iso3
+    plant.location = make_location(iso3)
     furnace_group = Mock(spec=FurnaceGroup)
     # Reset once per year by the caller (CommodityAllocations.reset_transport_emissions)
     furnace_group.transport_emissions = 0.0
@@ -46,8 +71,7 @@ def make_supplier(iso3: str) -> Supplier:
         `Supplier.location` is set in `__init__`, so the spec mock lacks it until assigned here.
     """
     supplier = Mock(spec=Supplier)
-    supplier.location = Mock(spec=Location)
-    supplier.location.iso3 = iso3
+    supplier.location = make_location(iso3)
     return supplier
 
 
@@ -73,8 +97,8 @@ def make_transport_kpi(reporter_iso: str, partner_iso: str, commodity: str, ghg_
     )
 
 
-def test_update_transport_emissions_sums_factor_times_volume_over_sources():
-    """A furnace group fed by a supplier and another furnace group gets the sum of factor times volume."""
+def test_update_transport_emissions_sums_factor_times_volume_times_distance_over_sources():
+    """A furnace group fed by a supplier and another furnace group gets the sum of factor x volume x distance."""
     supplier = make_supplier("AUS")
     source_plant, source_fg = make_plant_and_furnace_group("BRA")
     destination = make_plant_and_furnace_group("DEU")
@@ -94,7 +118,7 @@ def test_update_transport_emissions_sums_factor_times_volume_over_sources():
     )
 
     _, destination_fg = destination
-    assert destination_fg.transport_emissions == 0.5 * 100.0 + 0.2 * 50.0
+    assert destination_fg.transport_emissions == 0.5 * 100.0 * 20_000.0 + 0.2 * 50.0 * 10_000.0
 
 
 def test_update_transport_emissions_closely_allocated_commodity_is_zero():
@@ -165,7 +189,7 @@ def test_update_transport_emissions_ignores_demand_centre_destinations():
     )
 
     _, destination_fg = destination
-    assert destination_fg.transport_emissions == 0.4 * 10.0
+    assert destination_fg.transport_emissions == 0.4 * 10.0 * 20_000.0
     assert not hasattr(demand_centre, "transport_emissions")
 
 
@@ -195,7 +219,23 @@ def test_furnace_group_receiving_two_commodities_keeps_the_sum_of_both():
     for allocations in yearly_allocations:
         allocations.update_transport_emissions(transport_emissions)
 
-    assert destination_fg.transport_emissions == 0.25 * 100.0 + 0.1 * 40.0
+    assert destination_fg.transport_emissions == 0.25 * 100.0 * 20_000.0 + 0.1 * 40.0 * 1_000.0
+
+
+def test_route_without_a_country_distance_uses_the_geodesic_distance():
+    """A source location with no country-to-country distance for the destination falls back to geodesic km (B007)."""
+    supplier = make_supplier("NOR")
+    supplier.location.lat, supplier.location.lon = 0.0, 0.0
+    destination = make_plant_and_furnace_group("DEU")
+    destination[0].location.lat, destination[0].location.lon = 0.0, 1.0
+    allocations = {supplier: {destination: Volumes(10.0)}}
+
+    CommodityAllocations(commodity="steel", allocations=allocations).update_transport_emissions(
+        [make_transport_kpi("NOR", "DEU", "steel", 0.01)]
+    )
+
+    one_degree_at_equator_km = 111.32
+    assert destination[1].transport_emissions == pytest.approx(0.01 * 10.0 * one_degree_at_equator_km, rel=1e-3)
 
 
 def test_update_transport_emissions_placeholder_supplier_is_zero_and_not_warned(caplog):

@@ -12014,6 +12014,15 @@ class Environment:
         return allowed_by_year
 
 
+def _route_distance_km(from_location: Location, to_location: Location) -> float:
+    """Distance of a trade route in km: the source's country-to-country distance to the destination country when
+    known, otherwise the geodesic distance between the two locations."""
+    distances = from_location.distance_to_other_iso3
+    if distances is not None and to_location.iso3 in distances:
+        return distances[to_location.iso3]
+    return geodesic((from_location.lat, from_location.lon), (to_location.lat, to_location.lon)).kilometers
+
+
 class CommodityAllocations:
     """Container for commodity trade flows between sources and destinations.
 
@@ -12159,11 +12168,11 @@ class CommodityAllocations:
 
         For each allocation from source to destination, looks up the transport emission
         factor based on origin/destination ISO3 codes and commodity type, then calculates
-        total transport emissions as: emission_factor × volume.
+        transport emissions as: emission_factor × volume × distance.
 
         Args:
             transport_emissions: List of TransportKPI objects containing GHG emission factors
-                (tCO2e per tonne-km or per tonne) for different routes and commodities.
+                (tCO2e per tonne-km) for different routes and commodities.
 
         Side Effects:
             - Adds to fg.transport_emissions of each destination furnace group. It does not reset them:
@@ -12180,6 +12189,8 @@ class CommodityAllocations:
             - A cross-border route without a record for this commodity contributes 0.0 and is named in the warning.
             - Only updates destinations that are (Plant, FurnaceGroup) tuples.
             - Accumulates emissions across multiple sources to same destination.
+            - Distance is the country-to-country distance of the source location when it has one for the
+              destination country, otherwise the geodesic distance between the two locations (km).
         """
         logger = logging.getLogger(f"{__name__}.CommodityAllocations.update_transport_emissions")
         emission_factors = {
@@ -12193,15 +12204,18 @@ class CommodityAllocations:
         unrecorded_routes: set[tuple[str, str]] = set()
         for source in self.allocations:
             for destination in self.allocations[source]:
+                from_location = None
                 from_iso3 = None
                 to_iso3 = None
 
-                # Determine source ISO3
+                # Determine source location
                 if isinstance(source, tuple):
                     from_plant, _ = source
-                    from_iso3 = from_plant.location.iso3
+                    from_location = from_plant.location
                 elif hasattr(source, "location"):  # Supplier case
-                    from_iso3 = source.location.iso3
+                    from_location = source.location
+                if from_location is not None:
+                    from_iso3 = from_location.iso3
 
                 # Determine destination ISO3 and apply emissions
                 if isinstance(destination, tuple):
@@ -12209,7 +12223,8 @@ class CommodityAllocations:
                     to_iso3 = to_plant.location.iso3
 
                     if (
-                        from_iso3
+                        from_location is not None
+                        and from_iso3
                         and to_iso3
                         and from_iso3 != to_iso3
                         and PLACEHOLDER_SUPPLIER_ISO3 not in (from_iso3, to_iso3)
@@ -12218,7 +12233,10 @@ class CommodityAllocations:
                         if emission_factor is None:
                             unrecorded_routes.add((from_iso3, to_iso3))
                         else:
-                            to_fg.transport_emissions += emission_factor * self.allocations[source][destination]
+                            distance_km = _route_distance_km(from_location, to_plant.location)
+                            to_fg.transport_emissions += (
+                                emission_factor * self.allocations[source][destination] * distance_km
+                            )
 
         if unrecorded_routes:
             logger.warning(
