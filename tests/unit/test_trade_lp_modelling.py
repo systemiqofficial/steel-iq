@@ -35,10 +35,11 @@ def test_add_aggregate_commodity_constraints_matches_case_insensitive_mask():
     trade_lp.add_aggregate_commodity_constraint_parameters()
     trade_lp.add_aggregate_commodity_constraints_to_lp()
 
-    assert trade_lp.lp_model.allocations_of_bom_commodity_agg[(pc.name, "DRI")] == {
+    # Lists in inbound-arc order (B011), so the LP terms keep one order across runs
+    assert trade_lp.lp_model.allocations_of_bom_commodity_agg[(pc.name, "DRI")] == [
         ("dri_supplier", pc.name, "dri_high")
-    }
-    assert trade_lp.lp_model.all_inbound_allocations_agg[(pc.name, "DRI")] == set(arcs)
+    ]
+    assert trade_lp.lp_model.all_inbound_allocations_agg[(pc.name, "DRI")] == list(arcs)
 
     # The constraint must actually be built (not silently skipped) now that the mask matches
     assert (pc.name, "DRI") in trade_lp.lp_model.aggregate_commodity_maximum_ratio_constraints

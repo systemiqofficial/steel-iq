@@ -237,14 +237,17 @@ class Process:
 
     @property
     def products(self):
-        """Returns unique list of all commodities producible by this process.
+        """Returns unique list of all commodities producible by this process, in bill-of-materials order.
+
+        The order is fixed (not set order, which changes with PYTHONHASHSEED) because it sets the order of the
+        legal allocations, and so of the LP variables and constraints the solver sees.
 
         Cached after first access — bill_of_materials is treated as immutable
         after Process construction.
         """
         if self._products_cache is None:
             self._products_cache = list(
-                {commodity for bom in self.bill_of_materials for commodity in bom.output_commodities}
+                dict.fromkeys(commodity for bom in self.bill_of_materials for commodity in bom.output_commodities)
             )
         return self._products_cache
 
@@ -1131,8 +1134,10 @@ class TradeLPModel:
 
             for bom in pc.process.bill_of_materials:
                 bom_c = bom.commodity.name
-                same_output_set = set()
-                bom_commodity_set = set()
+                # Lists in inbound-arc order (arcs are unique), not sets: set order changes with PYTHONHASHSEED and
+                # would reorder the terms of the ratio constraints between runs
+                same_output_set: list[tuple[str, str, str]] = []
+                bom_commodity_set: list[tuple[str, str, str]] = []
 
                 # Get the "target output commodity" for bom_c on this PC
                 # (may be None if (pc_name, bom_c) not in feedstock_outputs_for_pc)
@@ -1142,11 +1147,11 @@ class TradeLPModel:
                 for f, t, c in arcs_into_pc:
                     # same_output_set: feedstock that yields the same "primary output" as bom_c
                     if c in feedstock_outputs_for_pc and feedstock_outputs_for_pc[c] == reference_outputs:
-                        same_output_set.add((f, t, c))
+                        same_output_set.append((f, t, c))
 
                     # bom_commodity_set: arcs for which c == bom_c
                     if c == bom_c:
-                        bom_commodity_set.add((f, t, c))
+                        bom_commodity_set.append((f, t, c))
 
                 self.lp_model.allocations_that_produce_same_outputs[pc_name, bom_c] = same_output_set
                 self.lp_model.allocations_of_bom_commodity[pc_name, bom_c] = bom_commodity_set
@@ -1449,8 +1454,9 @@ class TradeLPModel:
                     if (
                         pc.process.type == ProcessType.PRODUCTION
                     ):  # model.process_has_incoming_connections[pc.process] and #Ioana 20.05.: taking this out, having furnace groups that materialize stuff out of thin air
-                        in_dep_set = set()
-                        in_bom_set = set()
+                        # Lists in inbound-arc order, not sets: set order changes with PYTHONHASHSEED
+                        in_dep_set: list[tuple[str, str, str]] = []
+                        in_bom_set: list[tuple[str, str, str]] = []
 
                         # Loop once over all possible (f, t, c) in the model
                         for f, t, c in model.inbound_arcs[pc_name]:
@@ -1458,12 +1464,12 @@ class TradeLPModel:
                             #   to_pc_name == pc_name
                             #   commodity_name == dep_com_name
                             if c == dep_com_name:
-                                in_dep_set.add((f, t, c))
+                                in_dep_set.append((f, t, c))
                             # Subset #2: allocations that send out 'bom_c_name' to 'pc_name'
                             #   to_pc_name == pc_name
                             #   commodity_name == bom_c_name
                             if c == bom_c_name:
-                                in_bom_set.add((f, t, c))
+                                in_bom_set.append((f, t, c))
 
                         # Store them on the model
                         model.allocations_of_dependent_commodities_to_pc[pc_name, dep_com_name] = in_dep_set
@@ -1471,12 +1477,13 @@ class TradeLPModel:
                             pc_name,
                             dep_com_name,
                         ) not in model.allocations_of_boms_that_need_dependent_commodity_to_pc:
+                            # Dict keys: an ordered set, so the union below keeps arc order and drops repeats
                             model.allocations_of_boms_that_need_dependent_commodity_to_pc[pc_name, dep_com_name] = (
-                                in_bom_set
+                                dict.fromkeys(in_bom_set)
                             )
                         else:
-                            model.allocations_of_boms_that_need_dependent_commodity_to_pc[pc_name, dep_com_name] |= (
-                                in_bom_set
+                            model.allocations_of_boms_that_need_dependent_commodity_to_pc[pc_name, dep_com_name].update(
+                                dict.fromkeys(in_bom_set)
                             )
 
         def dependent_commodities_rule(model, pc_name, dep_com_name):
@@ -1749,10 +1756,11 @@ class TradeLPModel:
                     continue
 
                 # Collect all incoming allocations (denominator for ratio)
-                all_inbound_set = set(arcs_into_pc)  # All incoming allocations
+                # Lists in inbound-arc order, not sets, so the constraint terms keep one order across runs
+                all_inbound_set = list(arcs_into_pc)  # All incoming allocations
 
                 # Collect allocations matching the commodity mask (numerator for ratio)
-                bom_commodity_set = set()
+                bom_commodity_set: list[tuple[str, str, str]] = []
 
                 # Loop only over arcs leading into pc_name
                 mask_lower = commodity_mask.lower()
@@ -1761,7 +1769,7 @@ class TradeLPModel:
                     # uppercase, e.g. "DRI"; commodity names are always lowercase) —
                     # same semantics as AggregatedMetallicChargeConstraint.matches_feedstock
                     if c.lower().startswith(mask_lower):
-                        bom_commodity_set.add((f, t, c))
+                        bom_commodity_set.append((f, t, c))
 
                 # Store the sets for this process center and commodity mask
                 self.lp_model.all_inbound_allocations_agg[pc_name, commodity_mask] = all_inbound_set
