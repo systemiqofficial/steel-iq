@@ -27,6 +27,9 @@ def make_plant_and_furnace_group(iso3: str) -> tuple[Plant, FurnaceGroup]:
     plant.location = Mock(spec=Location)
     plant.location.iso3 = iso3
     furnace_group = Mock(spec=FurnaceGroup)
+    # Reset once per year by the caller (CommodityAllocations.reset_transport_emissions)
+    furnace_group.transport_emissions = 0.0
+    plant.furnace_groups = [furnace_group]
     return plant, furnace_group
 
 
@@ -166,19 +169,33 @@ def test_update_transport_emissions_ignores_demand_centre_destinations():
     assert not hasattr(demand_centre, "transport_emissions")
 
 
-def test_update_transport_emissions_does_not_double_count_on_repeat_call():
-    """Calling the method twice resets the furnace group first, so the value does not accumulate."""
+def test_furnace_group_receiving_two_commodities_keeps_the_sum_of_both():
+    """One reset per year, then one call per commodity: the furnace group keeps both commodities' emissions (B006).
+
+    Hot metal comes last on purpose: it used to reset every receiving furnace group and then return early.
+    """
     supplier = make_supplier("AUS")
+    other_supplier = make_supplier("SWE")
     destination = make_plant_and_furnace_group("DEU")
-    allocations = {supplier: {destination: Volumes(100.0)}}
-    transport_emissions = [make_transport_kpi("AUS", "DEU", "hbi_high", 0.25)]
-    commodity_allocations = CommodityAllocations(commodity="hbi_high", allocations=allocations)
+    plant, destination_fg = destination
+    destination_fg.transport_emissions = 123.0  # left over from last year
+    transport_emissions = [
+        make_transport_kpi("AUS", "DEU", "hbi_high", 0.25),
+        make_transport_kpi("SWE", "DEU", "scrap", 0.1),
+    ]
+    yearly_allocations = [
+        CommodityAllocations(commodity="hbi_high", allocations={supplier: {destination: Volumes(100.0)}}),
+        CommodityAllocations(commodity="scrap", allocations={other_supplier: {destination: Volumes(40.0)}}),
+        CommodityAllocations(
+            commodity="hot_metal", allocations={make_plant_and_furnace_group("DEU"): {destination: Volumes(70.0)}}
+        ),
+    ]
 
-    commodity_allocations.update_transport_emissions(transport_emissions)
-    commodity_allocations.update_transport_emissions(transport_emissions)
+    CommodityAllocations.reset_transport_emissions([plant])
+    for allocations in yearly_allocations:
+        allocations.update_transport_emissions(transport_emissions)
 
-    _, destination_fg = destination
-    assert destination_fg.transport_emissions == 0.25 * 100.0
+    assert destination_fg.transport_emissions == 0.25 * 100.0 + 0.1 * 40.0
 
 
 def test_update_transport_emissions_placeholder_supplier_is_zero_and_not_warned(caplog):

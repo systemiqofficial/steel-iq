@@ -12,7 +12,20 @@ import random
 import time
 import uuid
 from geopy.distance import geodesic  # type: ignore
-from typing import TYPE_CHECKING, TypeVar, ClassVar, FrozenSet, Dict, Tuple, Union, Any, Callable, Optional, TypedDict
+from typing import (
+    TYPE_CHECKING,
+    TypeVar,
+    ClassVar,
+    FrozenSet,
+    Dict,
+    Tuple,
+    Union,
+    Any,
+    Callable,
+    Iterable,
+    Optional,
+    TypedDict,
+)
 from collections import defaultdict, Counter
 from steelo.domain import events, commands
 from steelo.domain.calculate_costs import (
@@ -12142,7 +12155,7 @@ class CommodityAllocations:
         return f"{len(self.allocations)} CommodityAllocations"
 
     def update_transport_emissions(self, transport_emissions: list[TransportKPI]) -> None:
-        """Calculate and set transport emissions for all commodity allocations.
+        """Add this commodity's transport emissions to the receiving furnace groups.
 
         For each allocation from source to destination, looks up the transport emission
         factor based on origin/destination ISO3 codes and commodity type, then calculates
@@ -12153,9 +12166,9 @@ class CommodityAllocations:
                 (tCO2e per tonne-km or per tonne) for different routes and commodities.
 
         Side Effects:
-            - Resets all furnace group transport_emissions to 0.0.
-            - Sets fg.transport_emissions for each destination furnace group to the sum of
-              transport emissions from all incoming allocations.
+            - Adds to fg.transport_emissions of each destination furnace group. It does not reset them:
+              the caller resets every furnace group once per year (reset_transport_emissions) and then
+              calls this method once per commodity, so a furnace group keeps the sum over all commodities.
             - Logs one warning listing the cross-border routes that have no record for this commodity.
 
         Notes:
@@ -12172,13 +12185,6 @@ class CommodityAllocations:
         emission_factors = {
             (te.reporter_iso, te.partner_iso, te.commodity): te.ghg_factor for te in transport_emissions
         }
-
-        # First, set all to 0:
-        for source in self.allocations:
-            for destination in self.allocations[source]:
-                if isinstance(destination, tuple):
-                    plant, fg = destination
-                    fg.transport_emissions = 0.0
 
         if self.commodity in CLOSELY_ALLOCATED_PRODUCTS:
             return
@@ -12219,6 +12225,14 @@ class CommodityAllocations:
                 f"No {self.commodity} transport emission record for {len(unrecorded_routes)} cross-border routes; "
                 f"counted as zero: " + ", ".join(f"{a}->{b}" for a, b in sorted(unrecorded_routes))
             )
+
+    @staticmethod
+    def reset_transport_emissions(plants: Iterable["Plant"]) -> None:
+        """Set transport_emissions of every furnace group to 0.0, once per year before the per-commodity
+        update_transport_emissions calls."""
+        for plant in plants:
+            for fg in plant.furnace_groups:
+                fg.transport_emissions = 0.0
 
     def create_cost_curve(self, environment: Environment):
         total_demand = self.calculate_total_volumes()

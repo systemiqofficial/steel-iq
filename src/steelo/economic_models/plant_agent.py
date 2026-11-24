@@ -26,6 +26,7 @@ from steelo.domain.commands import (
 )
 from steelo.domain.calculate_costs import collect_subsidies_for_geo
 from steelo.domain.constants import T_TO_KT, Volumes
+from steelo.domain.models import CommodityAllocations
 from steelo.domain.events import SteelAllocationsCalculated
 from steelo.domain.trade_modelling.set_up_steel_trade_lp import (
     log_carbon_border_outcomes,
@@ -514,6 +515,8 @@ class AllocationModel:
         # Post-processing: plotting and CSV export
         postprocess_start = time.time()
 
+        # Reset once per year, then each commodity adds its share, so a furnace group keeps the sum over commodities
+        CommodityAllocations.reset_transport_emissions(bus.uow.plants.list())
         if bus.env.transport_kpis:  # Check if list is not empty
             for _, allocations in commodity_allocations.items():
                 allocations.update_transport_emissions(transport_emissions=bus.env.transport_kpis)
