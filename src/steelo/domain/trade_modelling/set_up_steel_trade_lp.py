@@ -602,7 +602,8 @@ def enforce_trade_tariffs_on_allocations(
     Notes:
         - Iron products (hot_metal, pig_iron, dri) are mapped to "iron" for tariff lookup
         - Wildcards "*" expand to all relevant countries
-        - Multiple tariffs on same route: quotas use minimum, taxes are summed
+        - Multiple tariffs on same route: quotas use minimum, taxes (absolute and percentage) are summed,
+          so the total does not depend on the row order
         - Percentage taxes calculated from average_commodity_price_per_region
         - NaN values are skipped
         - Tariff data added via lp_model.add_tariff_information(quota_dict, tax_dict)
@@ -613,6 +614,11 @@ def enforce_trade_tariffs_on_allocations(
     quota_dict: dict[tuple[str, str, str], float] = {}
     tax_dict: dict[tuple[str, str, str], float] = {}
     average_commodity_price_per_region = message_bus.env.average_commodity_price_per_region
+
+    def _add_tax(key: tuple[str, str, str], amount: float) -> None:
+        # Overlapping tariff rows on one route combine: every row adds its amount, whatever the row order
+        tax_dict[key] = tax_dict.get(key, 0.0) + amount
+
     for trade_tariff in active_trade_tariffs:
         if trade_tariff.commodity is not None and trade_tariff.commodity.lower() in IRON_PRODUCTS:
             cost_commodity = "iron"
@@ -644,30 +650,15 @@ def enforce_trade_tariffs_on_allocations(
         if isinstance(trade_tariff.tax_absolute, float) and not (
             math.isnan(trade_tariff.tax_absolute) or trade_tariff.tax_absolute != trade_tariff.tax_absolute
         ):
-            if (
-                trade_tariff.from_iso3 or "unknown",
-                trade_tariff.to_iso3 or "unknown",
-                trade_tariff.commodity.lower() if trade_tariff.commodity is not None else "unknown",
-            ) in tax_dict:
-                # If the tax is already set, add the new tax to the existing one
-                if trade_tariff.commodity is not None:
-                    tax_dict[
-                        (
-                            trade_tariff.from_iso3 or "unknown",
-                            trade_tariff.to_iso3 or "unknown",
-                            trade_tariff.commodity.lower(),
-                        )
-                    ] += trade_tariff.tax_absolute
-            else:
-                # If the tax is not set, set it to the trade tariff tax
-                if trade_tariff.commodity is not None:
-                    tax_dict[
-                        (
-                            trade_tariff.from_iso3 or "unknown",
-                            trade_tariff.to_iso3 or "unknown",
-                            trade_tariff.commodity.lower(),
-                        )
-                    ] = trade_tariff.tax_absolute
+            if trade_tariff.commodity is not None:
+                _add_tax(
+                    (
+                        trade_tariff.from_iso3 or "unknown",
+                        trade_tariff.to_iso3 or "unknown",
+                        trade_tariff.commodity.lower(),
+                    ),
+                    trade_tariff.tax_absolute,
+                )
         if isinstance(trade_tariff.tax_percentage, float) and not (
             math.isnan(trade_tariff.tax_percentage) or trade_tariff.tax_percentage != trade_tariff.tax_percentage
         ):
@@ -675,13 +666,14 @@ def enforce_trade_tariffs_on_allocations(
                 average_price = average_commodity_price_per_region[
                     (cost_commodity, trade_tariff.from_iso3 or "unknown")
                 ]
-                tax_dict[
+                _add_tax(
                     (
                         trade_tariff.from_iso3 or "unknown",
                         trade_tariff.to_iso3 or "unknown",
                         trade_tariff.commodity.lower() if trade_tariff.commodity is not None else "unknown",
-                    )
-                ] = trade_tariff.tax_percentage * average_price
+                    ),
+                    trade_tariff.tax_percentage * average_price,
+                )
             elif trade_tariff.from_iso3 == "*":
                 keys_of_region = [
                     (comm, iso3) for (comm, iso3) in average_commodity_price_per_region.keys() if comm == cost_commodity
@@ -694,8 +686,9 @@ def enforce_trade_tariffs_on_allocations(
                     # keyed as "iron" would also hit every other iron product
                     tariff_commodity = trade_tariff.commodity.lower() if trade_tariff.commodity is not None else ""
                     for comm, iso3 in keys_of_region:
-                        tax_dict[(iso3 or "unknown", trade_tariff.to_iso3 or "unknown", tariff_commodity)] = (
-                            trade_tariff.tax_percentage * average_commodity_price_per_region[(comm, iso3)]
+                        _add_tax(
+                            (iso3 or "unknown", trade_tariff.to_iso3 or "unknown", tariff_commodity),
+                            trade_tariff.tax_percentage * average_commodity_price_per_region[(comm, iso3)],
                         )
             elif trade_tariff.to_iso3 == "*":
                 # Universal export tariffs from specific country to all destinations
@@ -711,13 +704,14 @@ def enforce_trade_tariffs_on_allocations(
 
                     for dest_iso3 in all_destination_countries:
                         if dest_iso3 != (trade_tariff.from_iso3 or "unknown"):  # Don't apply to domestic trade
-                            tax_dict[
+                            _add_tax(
                                 (
                                     trade_tariff.from_iso3 or "unknown",
                                     dest_iso3,
                                     trade_tariff.commodity.lower() if trade_tariff.commodity is not None else "unknown",
-                                )
-                            ] = trade_tariff.tax_percentage * average_price
+                                ),
+                                trade_tariff.tax_percentage * average_price,
+                            )
                 else:
                     logger.warning(
                         f"cannot find average price for {cost_commodity} in {trade_tariff.from_iso3 or 'unknown'}"
@@ -735,8 +729,9 @@ def enforce_trade_tariffs_on_allocations(
                     # Keys use the price family ("iron", "steel"); potential_tariff_keys matches
                     # "iron" to every iron product on lookup
                     for comm, iso3 in keys_of_region:
-                        tax_dict[(trade_tariff.from_iso3 or "unknown", trade_tariff.to_iso3 or "unknown", comm)] = (
-                            trade_tariff.tax_percentage * average_commodity_price_per_region[(comm, iso3)]
+                        _add_tax(
+                            (trade_tariff.from_iso3 or "unknown", trade_tariff.to_iso3 or "unknown", comm),
+                            trade_tariff.tax_percentage * average_commodity_price_per_region[(comm, iso3)],
                         )
     # Remove entries from tax_dict where the value is NaN or infinity
     tax_dict = {key: value for key, value in tax_dict.items() if not (math.isnan(value) or math.isinf(value))}
