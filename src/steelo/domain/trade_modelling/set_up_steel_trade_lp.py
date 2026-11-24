@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from steelo.simulation import SimulationConfig
 from collections import Counter, defaultdict
 import pyomo.environ as pyo
-from steelo.domain.constants import LP_TOLERANCE, T_TO_KT
+from steelo.domain.constants import LP_TOLERANCE, PLACEHOLDER_SUPPLIER_ISO3, T_TO_KT
 
 
 def _ensure_secondary_feedstock_supplier(
@@ -1172,7 +1172,7 @@ def set_up_steel_trade_lp(
                 lat=52.22,
                 lon=-4.53,
                 country="dummy country",
-                iso3="XXX",
+                iso3=PLACEHOLDER_SUPPLIER_ISO3,
                 region="dummy region",
             )
             _ensure_secondary_feedstock_supplier(

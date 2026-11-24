@@ -83,6 +83,10 @@ class Commodities(Enum):
     LIQUID_IRON = "liquid_iron"
 
 
+# Placeholder country of the pooled secondary feedstock suppliers (e.g. scrap). Routes from it are not real
+# trade routes, so they have no transport cost or emission record.
+PLACEHOLDER_SUPPLIER_ISO3 = "XXX"
+
 # Product categories - moved to SimulationConfig
 CLOSELY_ALLOCATED_PRODUCTS = [
     Commodities.DRI_HIGH.value,

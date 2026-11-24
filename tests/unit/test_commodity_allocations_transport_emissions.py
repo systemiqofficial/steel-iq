@@ -2,7 +2,7 @@ import logging
 from unittest.mock import Mock
 
 
-from steelo.domain.constants import Volumes
+from steelo.domain.constants import PLACEHOLDER_SUPPLIER_ISO3, Volumes
 from steelo.domain.models import (
     CommodityAllocations,
     DemandCenter,
@@ -179,3 +179,17 @@ def test_update_transport_emissions_does_not_double_count_on_repeat_call():
 
     _, destination_fg = destination
     assert destination_fg.transport_emissions == 0.25 * 100.0
+
+
+def test_update_transport_emissions_placeholder_supplier_is_zero_and_not_warned(caplog):
+    """The pooled placeholder supplier (XXX) is not a real trade route: zero emissions and no warning."""
+    supplier = make_supplier(PLACEHOLDER_SUPPLIER_ISO3)
+    destination = make_plant_and_furnace_group("DEU")
+    allocations = {supplier: {destination: Volumes(100.0)}}
+
+    with caplog.at_level(logging.WARNING):
+        CommodityAllocations(commodity="scrap", allocations=allocations).update_transport_emissions([])
+
+    _, destination_fg = destination
+    assert destination_fg.transport_emissions == 0.0
+    assert "No scrap transport emission record" not in caplog.text

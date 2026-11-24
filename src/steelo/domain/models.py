@@ -58,6 +58,7 @@ from steelo.domain.constants import (
     MINIMUM_UTILIZATION_RATE_FOR_COST_CURVE,
     MINIMUM_PRODUCTION_VOLUME_FOR_COST_CURVE,
     CLOSELY_ALLOCATED_PRODUCTS,
+    PLACEHOLDER_SUPPLIER_ISO3,
     MWH_TO_KWH,
     PERkWh_TO_PERMWh,
     PERMWh_TO_PERkWh,
@@ -12161,6 +12162,8 @@ class CommodityAllocations:
             - Builds a (from_iso3, to_iso3, commodity) to factor dictionary once per call.
             - Domestic routes and closely allocated products (hot metal, DRI, liquid iron) contribute 0.0:
               the transport data has no domestic routes, and these products travel a few kilometres at most.
+            - Routes from or to the placeholder supplier country (PLACEHOLDER_SUPPLIER_ISO3) contribute 0.0 and
+              are not warned about: they are not real trade routes.
             - A cross-border route without a record for this commodity contributes 0.0 and is named in the warning.
             - Only updates destinations that are (Plant, FurnaceGroup) tuples.
             - Accumulates emissions across multiple sources to same destination.
@@ -12199,7 +12202,12 @@ class CommodityAllocations:
                     to_plant, to_fg = destination
                     to_iso3 = to_plant.location.iso3
 
-                    if from_iso3 and to_iso3 and from_iso3 != to_iso3:
+                    if (
+                        from_iso3
+                        and to_iso3
+                        and from_iso3 != to_iso3
+                        and PLACEHOLDER_SUPPLIER_ISO3 not in (from_iso3, to_iso3)
+                    ):
                         emission_factor = emission_factors.get((from_iso3, to_iso3, self.commodity))
                         if emission_factor is None:
                             unrecorded_routes.add((from_iso3, to_iso3))

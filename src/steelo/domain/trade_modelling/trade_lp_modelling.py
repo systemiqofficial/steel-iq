@@ -12,6 +12,18 @@ import time
 from pathlib import Path
 import functools
 from steelo.adapters.geospatial.geospatial_toolbox import haversine_distance
+from steelo.domain.constants import CLOSELY_ALLOCATED_PRODUCTS, PLACEHOLDER_SUPPLIER_ISO3
+
+
+def _route_needs_transport_record(from_iso3: str, to_iso3: str, commodity: str) -> bool:
+    """Whether a route should have a transport cost record: cross-border, not a closely allocated product and
+    not from or to the placeholder supplier country."""
+    return (
+        from_iso3 != to_iso3
+        and commodity.lower() not in CLOSELY_ALLOCATED_PRODUCTS
+        and PLACEHOLDER_SUPPLIER_ISO3 not in (from_iso3, to_iso3)
+    )
+
 
 # Pyomo APPSI solver interface name and reproducibility-seed option name per supported backend.
 _SOLVER_FACTORY_NAMES = {"highs": "appsi_highs", "gurobi": "appsi_gurobi"}
@@ -1167,11 +1179,15 @@ class TradeLPModel:
         logger = logging.getLogger(f"{__name__}.add_allocation_costs_as_parameters_to_lp")
         self.lp_model.allocation_costs = {}
         self.lp_model.carbon_border_charge = {}
+        uncosted_routes: set[tuple[str, str, str]] = set()
         for from_pc, to_pc, commodity in self.legal_allocations:
             # Get location-specific transportation cost
             transportation_cost = self.get_transportation_cost(
                 from_pc.location.iso3, to_pc.location.iso3, commodity.name
             )
+            route = (from_pc.location.iso3, to_pc.location.iso3, commodity.name.lower())
+            if route not in self._transportation_cost_lookup and _route_needs_transport_record(*route):
+                uncosted_routes.add(route)
 
             # Get willingness to pay for this destination and commodity
             wtp_key = (to_pc.location.iso3, commodity.name)
@@ -1183,6 +1199,11 @@ class TradeLPModel:
                 + self.lp_model.tariff_tax[from_pc.name, to_pc.name, commodity.name]
                 + from_pc.production_cost  # Production cost (carbon cost) at the source process center
                 - willingness_to_pay_value  # Reduce cost for high-WTP destinations
+            )
+        if uncosted_routes:
+            logger.warning(
+                f"No transport cost record for {len(uncosted_routes)} cross-border routes; counted as free: "
+                + ", ".join(f"{a}->{b} ({c})" for a, b, c in sorted(uncosted_routes))
             )
         # add a check to ensure allocation costs aren't insane:
         for key in self.lp_model.allocation_costs:
