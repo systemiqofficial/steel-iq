@@ -66,7 +66,7 @@ packages = ["src/steelo", "src/network_optimisation", "src/steeloweb"]
 
 [dependency-groups]
 dev = [
-    "pytest>=8",
+    "pytest>=9.0.3",
     "coverage>=7",
     "mypy",
     "jupyterlab>=4.3.0",
