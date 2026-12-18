@@ -69,7 +69,7 @@ dev = [
     "pytest>=8",
     "coverage>=7",
     "mypy",
-    "jupyterlab>=4.3.0",
+    "jupyterlab>=4.5.11",
     "pytest-mock>=3",
     "pandas-stubs>=2.2.3.241009",
     "ruff>=0.8.0",
